@@ -1,8 +1,9 @@
 /*
- * Lampa Online — first Filmix build (0.1.0)
+ * Lampa Online — Filmix core with Z01-inspired interface (0.2.0)
  * Based on the Filmix FX source supplied by the user.
- * Filmix is the only connected source in this build. Z01 free-source transport
- * is not yet integrated; Z01 VIP endpoints/features are not included.
+ * Filmix remains the primary connected source. The interface is rebuilt in a
+ * Z01-inspired style; additional free sources are not integrated in this build.
+ * Z01 VIP endpoints/features are not included.
  * API GET requests try all configured Filmix hosts and remember the working host.
  */
 (function () {
@@ -12,7 +13,7 @@
   window.lampa_online_hybrid = true;
 
   var LOG_TAG = 'Lampa Online';
-  var FX_VERSION = '0.1.0';
+  var FX_VERSION = '0.2.0';
   var FX_PROXY_DEFAULT = 'https://cors.jacred.stream/';
   var REQUEST_TIMEOUT = 10000;
   var HOST_TIMEOUT = 4000;
@@ -951,6 +952,10 @@
     var initialized;
     var balanser_timer;
     var images = [];
+    var modernFilterItems = { season: [], voice: [] };
+    var modernChoice = { season: 0, voice: 0 };
+    var modernOpen = '';
+    var modernFrame = null;
     var filter_translate = {
       season: Lampa.Lang.translate('torrent_serial_season'),
       voice: Lampa.Lang.translate('torrent_parser_voice'),
@@ -992,10 +997,10 @@
 
       if (filter.addButtonBack) filter.addButtonBack();
       filter.render().find('.filter--sort').remove();
+      // The native FX filter header is intentionally not mounted: Lampa Online
+      // renders its own Z01-inspired search and season/voice controls below.
       files.appendFiles(scroll.render());
-      files.appendHead(filter.render());
       scroll.body().addClass('torrent-list');
-      scroll.minus(files.render().find('.explorer__files-head'));
       this.search();
     };
 
@@ -1149,6 +1154,8 @@
     this.filter = function (filter_items, choice) {
       var _this4 = this;
 
+      modernFilterItems = filter_items || { season: [], voice: [] };
+      modernChoice = choice || modernChoice;
       var select = [];
 
       var add = function add(type, title) {
@@ -1689,6 +1696,432 @@
      */
 
 
+
+    /* ---------------------------------------------------------------------
+     * Lampa Online interface
+     * A standalone Z01-inspired presentation layer. Filmix network, account,
+     * file resolution and playback remain handled by the existing FX adapter.
+     * --------------------------------------------------------------------- */
+    function installModernStyles() {
+      if (document.getElementById('lampa-online-modern-style')) return;
+      var css = [
+        '.lo-ui{padding:0 .25em 3em;box-sizing:border-box;line-height:1.35}',
+        '.lo-ui *{box-sizing:border-box}',
+        '.lo-head{display:flex;align-items:center;padding:0 .15em .9em;min-height:5.7em}',
+        '.lo-head__art{position:relative;flex:0 0 4.5em;width:4.5em;height:6.2em;margin-right:1em;border-radius:.42em;overflow:hidden;background:rgba(255,255,255,.08)}',
+        '.lo-head__art img{width:100%;height:100%;object-fit:cover;opacity:0;transition:opacity .25s}',
+        '.lo-head__art--loaded img{opacity:1}',
+        '.lo-head__body{flex:1;min-width:0}',
+        '.lo-head__eyebrow{font-size:.76em;letter-spacing:.11em;text-transform:uppercase;opacity:.48;margin-bottom:.28em}',
+        '.lo-head__title{font-size:1.65em;font-weight:600;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+        '.lo-head__sub{font-size:.94em;opacity:.54;margin-top:.25em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+        '.lo-head__status{font-size:.9em;opacity:.72;margin-left:1em;white-space:nowrap}',
+        '.lo-progress{height:.22em;border-radius:1em;background:rgba(255,255,255,.12);margin:0 .15em 1.15em;overflow:hidden}',
+        '.lo-progress__fill{height:100%;background:#7cc4ff}',
+        '.lo-toolbar{display:flex;flex-wrap:wrap;align-items:stretch;margin:0 0 1.1em}',
+        '.lo-chip{position:relative;min-width:9.5em;max-width:23em;padding:.55em 2em .58em .85em;margin:0 .65em .55em 0;border-radius:.38em;background:rgba(255,255,255,.085);overflow:hidden}',
+        '.lo-chip__name{font-size:.72em;letter-spacing:.07em;text-transform:uppercase;opacity:.48}',
+        '.lo-chip__value{font-size:1.05em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+        '.lo-chip__arrow{position:absolute;right:.8em;top:50%;width:.48em;height:.48em;border-right:.13em solid currentColor;border-bottom:.13em solid currentColor;transform:translateY(-70%) rotate(45deg);opacity:.55}',
+        '.lo-chip--source{padding-left:2.1em}',
+        '.lo-chip--source:before{content:"";position:absolute;left:.9em;top:50%;width:.55em;height:.55em;margin-top:-.28em;border-radius:50%;background:#7bd88f;box-shadow:0 0 .6em rgba(123,216,143,.45)}',
+        '.lo-chip.focus{background:#fff;color:#111}',
+        '.lo-chip.focus .lo-chip__name{opacity:.55}',
+        '.lo-chip--open{background:rgba(124,196,255,.22)}',
+        '.lo-options{display:flex;flex-wrap:wrap;margin:-.1em -.28em 1.05em}',
+        '.lo-option{width:25%;padding:0 .28em .55em}',
+        '.lo-option__in{min-height:2.9em;padding:.6em .75em;background:rgba(255,255,255,.07);border-radius:.38em;overflow:hidden}',
+        '.lo-option__title{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+        '.lo-option__note{font-size:.78em;opacity:.48;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+        '.lo-option.focus .lo-option__in{background:#fff;color:#111}',
+        '.lo-option--active .lo-option__in{box-shadow:inset 0 0 0 .13em #7cc4ff}',
+        '.lo-grid{display:flex;flex-wrap:wrap;margin:0 -.42em}',
+        '.lo-tile{width:25%;padding:0 .42em 1.1em;min-width:0}',
+        '.lo-tile__art{position:relative;padding-top:56.25%;border-radius:.43em;overflow:hidden;background:rgba(255,255,255,.075)}',
+        '.lo-tile__art img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:0;transition:opacity .25s}',
+        '.lo-tile__art--loaded img{opacity:1}',
+        '.lo-tile__num{position:absolute;left:.5em;top:.45em;padding:.08em .43em;border-radius:.25em;background:rgba(0,0,0,.62);font-size:1.08em;font-weight:700}',
+        '.lo-tile__quality{position:absolute;right:.5em;top:.45em;padding:.15em .42em;border-radius:.25em;background:rgba(0,0,0,.66);font-size:.73em;font-weight:700}',
+        '.lo-tile__check{position:absolute;left:.5em;bottom:.5em;width:1.45em;height:1.45em;padding:.25em;border-radius:50%;background:#7bd88f;color:#102017;font-size:.8em;text-align:center;font-weight:700}',
+        '.lo-tile__check:after{content:"✓"}',
+        '.lo-tile__time{position:absolute;right:.5em;bottom:.5em;padding:.1em .4em;border-radius:.25em;background:rgba(0,0,0,.65);font-size:.75em}',
+        '.lo-tile__line{position:absolute;left:0;right:0;bottom:0;height:.24em}',
+        '.lo-tile__line .time-line{display:block!important;height:100%;margin:0;background:rgba(0,0,0,.45)}',
+        '.lo-tile__line .time-line>div{background:#7cc4ff}',
+        '.lo-tile__body{padding:.48em .12em 0}',
+        '.lo-tile__title{font-size:1.02em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+        '.lo-tile__meta{font-size:.82em;opacity:.5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:.1em}',
+        '.lo-tile--seen .lo-tile__art img{opacity:.48}',
+        '.lo-tile--seen .lo-tile__title{opacity:.6}',
+        '.lo-tile--current .lo-tile__art{box-shadow:0 0 0 .16em #7cc4ff}',
+        '.lo-tile.focus .lo-tile__art{box-shadow:0 0 0 .2em #fff}',
+        '.lo-tile.focus.lo-tile--current .lo-tile__art{box-shadow:0 0 0 .2em #fff}',
+        '.lo-tile--soon{opacity:.42}',
+        '.lo-row{display:flex;align-items:center;padding:.65em .8em;margin:0 0 .48em;background:rgba(255,255,255,.065);border-radius:.4em;min-height:5em}',
+        '.lo-row__art{position:relative;flex:0 0 4.1em;width:4.1em;height:4.1em;margin-right:.9em;border-radius:.32em;overflow:hidden;background:rgba(255,255,255,.08)}',
+        '.lo-row__art img{width:100%;height:100%;object-fit:cover}',
+        '.lo-row__body{flex:1;min-width:0}',
+        '.lo-row__title{font-size:1.1em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+        '.lo-row__meta{font-size:.84em;opacity:.55;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+        '.lo-row__tag{padding:.22em .55em;margin-left:.7em;border-radius:.28em;background:rgba(255,255,255,.13);font-size:.8em;font-weight:700;white-space:nowrap}',
+        '.lo-row.focus{background:#fff;color:#111}',
+        '.lo-row.focus .lo-row__tag{background:rgba(0,0,0,.12)}',
+        '.lo-results{display:flex;flex-wrap:wrap;margin:0 -.42em}',
+        '.lo-result{width:20%;padding:0 .42em 1.1em}',
+        '.lo-result__art{position:relative;padding-top:145%;border-radius:.4em;overflow:hidden;background:rgba(255,255,255,.08)}',
+        '.lo-result__art img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}',
+        '.lo-result__body{padding:.45em .1em 0}',
+        '.lo-result__title{font-size:1em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+        '.lo-result__meta{font-size:.82em;opacity:.5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+        '.lo-result.focus .lo-result__art{box-shadow:0 0 0 .2em #fff}',
+        '.lo-message{padding:1.5em 1em;text-align:center;background:rgba(255,255,255,.045);border-radius:.45em;opacity:.8}',
+        '.lo-message__title{font-size:1.25em;font-weight:600;margin-bottom:.35em}',
+        '.lo-message__text{font-size:.92em;opacity:.65}',
+        '@media(max-width:1100px){.lo-tile{width:33.333%}.lo-result{width:25%}}',
+        '@media(max-width:700px){.lo-tile{width:50%}.lo-option{width:50%}.lo-result{width:33.333%}.lo-head__status{display:none}}',
+        '@media(max-width:430px){.lo-result{width:50%}.lo-head__title{font-size:1.3em}.lo-head__art{width:3.7em;height:5.2em;flex-basis:3.7em}}'
+      ].join('');
+      var style = document.createElement('style');
+      style.id = 'lampa-online-modern-style';
+      style.type = 'text/css';
+      style.appendChild(document.createTextNode(css));
+      (document.head || document.getElementsByTagName('head')[0] || document.body).appendChild(style);
+    }
+
+    function makeModernFrame(eyebrow) {
+      installModernStyles();
+      scroll.clear();
+      var root = $('<div class="lo-ui"></div>');
+      var header = $('<div class="lo-head"><div class="lo-head__art"><img alt=""></div><div class="lo-head__body"><div class="lo-head__eyebrow"></div><div class="lo-head__title"></div><div class="lo-head__sub"></div></div><div class="lo-head__status"></div></div>');
+      var toolbar = $('<div class="lo-toolbar"></div>');
+      var options = $('<div class="lo-options" style="display:none"></div>');
+      var list = $('<div class="lo-content"></div>');
+      var title = object.movie.title || object.movie.name || object.movie.original_title || object.movie.original_name || 'Онлайн';
+      var sub = object.movie.original_title || object.movie.original_name || '';
+      var picture = object.movie.backdrop_path || object.movie.poster_path || '';
+      var art = picture ? Lampa.TMDB.image('t/p/w300' + picture) : '';
+      header.find('.lo-head__eyebrow').text(eyebrow || 'Lampa Online  •  FILMIX');
+      header.find('.lo-head__title').text(title);
+      header.find('.lo-head__sub').text(sub && sub !== title ? sub : (object.movie.release_date || object.movie.first_air_date || ''));
+      if (art) {
+        var img = header.find('img')[0];
+        img.onload = function () { header.find('.lo-head__art').addClass('lo-head__art--loaded'); };
+        img.onerror = function () { img.style.display = 'none'; };
+        img.src = art;
+        images.push(img);
+      } else header.find('.lo-head__art').hide();
+      root.append(header).append(toolbar).append(options).append(list);
+      scroll.append(root);
+      modernFrame = { root: root, header: header, toolbar: toolbar, options: options, list: list };
+      return modernFrame;
+    }
+
+    function addModernSourceChip(frame) {
+      var chip = $('<div class="lo-chip lo-chip--source"><div class="lo-chip__name">Источник</div><div class="lo-chip__value">Filmix · основной</div></div>');
+      frame.toolbar.append(chip);
+    }
+
+    function openModernSearch() {
+      var enabled = Lampa.Controller.enabled().name;
+      if (Lampa.Input && Lampa.Input.edit) {
+        Lampa.Input.edit({
+          value: object.search || object.movie.original_title || object.movie.title || '',
+          free: true,
+          nosave: true,
+          title: Lampa.Lang.translate('search')
+        }, function (value) {
+          Lampa.Controller.toggle(enabled);
+          if (value && filter.onSearch) filter.onSearch(value);
+        });
+      } else if (filter.render) {
+        filter.render().find('.filter--search').trigger('hover:enter');
+      }
+    }
+
+    function addModernSearchChip(frame) {
+      var chip = $('<div class="lo-chip selector"><div class="lo-chip__name">Поиск</div><div class="lo-chip__value">Изменить запрос</div><div class="lo-chip__arrow"></div></div>');
+      chip.on('hover:enter', openModernSearch).on('hover:focus', function (e) {
+        last = e.target;
+        scroll.update($(e.target), true);
+      });
+      frame.toolbar.append(chip);
+    }
+
+    function addModernFilterChip(frame, type, label, value) {
+      var chip = $('<div class="lo-chip selector"><div class="lo-chip__name"></div><div class="lo-chip__value"></div><div class="lo-chip__arrow"></div></div>');
+      chip.find('.lo-chip__name').text(label);
+      chip.find('.lo-chip__value').text(value || 'Не выбрано');
+      if (modernOpen === type) chip.addClass('lo-chip--open');
+      chip.on('hover:enter', function () {
+        modernOpen = modernOpen === type ? '' : type;
+        frame.options.empty();
+        if (modernOpen) {
+          var options = modernFilterItems[type] || [];
+          options.forEach(function (name, index) {
+            var option = $('<div class="lo-option selector"><div class="lo-option__in"><div class="lo-option__title"></div><div class="lo-option__note"></div></div></div>');
+            option.find('.lo-option__title').text(name);
+            option.find('.lo-option__note').text(type === 'voice' ? 'Озвучка' : 'Сезон');
+            option.attr('data-lo-filter', type + ':' + index);
+            if (index === parseInt(modernChoice[type] || 0, 10)) option.addClass('lo-option--active');
+            option.on('hover:enter', function () {
+              if (source && source.filter) source.filter('filter', { stype: type }, { index: index });
+            }).on('hover:focus', function (e) {
+              last = e.target;
+              scroll.update($(e.target), true);
+            });
+            frame.options.append(option);
+          });
+          frame.options.show();
+        } else frame.options.hide();
+        frame.toolbar.find('.lo-chip').removeClass('lo-chip--open');
+        if (modernOpen) chip.addClass('lo-chip--open');
+        Lampa.Controller.enable('content');
+      }).on('hover:focus', function (e) {
+        last = e.target;
+        scroll.update($(e.target), true);
+      });
+      frame.toolbar.append(chip);
+    }
+
+    function fillModernToolbar(frame) {
+      addModernSourceChip(frame);
+      addModernSearchChip(frame);
+      var seasons = modernFilterItems.season || [];
+      var voices = modernFilterItems.voice || [];
+      var choice = modernChoice || {};
+      if (seasons.length) {
+        addModernFilterChip(frame, 'season', Lampa.Lang.translate('torrent_serial_season'), seasons[choice.season] || seasons[0]);
+      }
+      if (voices.length) {
+        addModernFilterChip(frame, 'voice', Lampa.Lang.translate('torrent_parser_voice'), voices[choice.voice] || voices[0]);
+      }
+    }
+
+    function modernItemImage(episode) {
+      var path = episode && episode.still_path;
+      if (!path) path = object.movie.backdrop_path || object.movie.poster_path || '';
+      return path ? Lampa.TMDB.image('t/p/w300' + path) : '';
+    }
+
+    function modernMeta(element, episode, serial) {
+      var values = [];
+      if (episode && episode.air_date) values.push(Lampa.Utils.parseTime(episode.air_date).full);
+      else if (!serial && object.movie.release_date) values.push(Lampa.Utils.parseTime(object.movie.release_date).full);
+      if (element.voice_name) values.push(element.voice_name);
+      if (element.time) values.push(element.time);
+      return values.join(' · ');
+    }
+
+    this.similars = function (json) {
+      var self = this;
+      var frame = makeModernFrame('ВЫБЕРИТЕ ВАРИАНТ  •  FILMIX');
+      addModernSourceChip(frame);
+      addModernSearchChip(frame);
+      frame.list.append($('<div class="lo-message"><div class="lo-message__title">Найдено несколько вариантов</div><div class="lo-message__text">Выберите фильм или сериал из списка.</div></div>'));
+      var grid = $('<div class="lo-results"></div>');
+      (json || []).forEach(function (elem) {
+        var name = elem.title || elem.ru_title || elem.en_title || elem.nameRu || elem.nameEn || 'Без названия';
+        var orig = elem.orig_title || elem.nameEn || '';
+        var year = ((elem.start_date || elem.year || '') + '').slice(0, 4);
+        var poster = elem.poster || elem.poster_url || elem.image || elem.cover || elem.img || '';
+        var card = $('<div class="lo-result selector"><div class="lo-result__art"><img alt=""></div><div class="lo-result__body"><div class="lo-result__title"></div><div class="lo-result__meta"></div></div></div>');
+        card.find('.lo-result__title').text(name);
+        card.find('.lo-result__meta').text([year, orig && orig !== name ? orig : ''].filter(Boolean).join(' · '));
+        if (poster && /^https?:\/\//i.test(poster)) card.find('img').attr('src', poster);
+        else card.find('img').remove();
+        card.on('hover:enter', function () {
+          self.activity.loader(true);
+          self.reset();
+          object.search_date = year;
+          selected_id = elem.id;
+          self.extendChoice();
+          if (source && source.search) source.search(object, [elem]);
+          else self.doesNotAnswer();
+        }).on('hover:focus', function (e) {
+          last = e.target;
+          scroll.update($(e.target), true);
+        });
+        grid.append(card);
+      });
+      frame.list.append(grid);
+      last = grid.find('.lo-result')[0] || false;
+      Lampa.Controller.enable('content');
+    };
+
+    this.draw = function (items, params) {
+      var self = this;
+      params = params || {};
+      if (!items || !items.length) return this.empty();
+      var serial = !!object.movie.name;
+      var drawItems = items.slice();
+      this.getEpisodes(items[0].season, function (episodes) {
+        var frame = makeModernFrame(serial ? 'СЕЗОНЫ И СЕРИИ  •  FILMIX' : 'ВЫБОР ВЕРСИИ  •  FILMIX');
+        fillModernToolbar(frame);
+        var viewed = Lampa.Storage.cache('online_view', 5000, []);
+        var choice = self.getChoice();
+        var grid = serial ? $('<div class="lo-grid"></div>') : $('<div class="lo-rows"></div>');
+        var focusElement = false;
+        var firstElement = false;
+        var progressSeen = 0;
+        var seasonNo = items[0].season || 1;
+        var watchedInSeason = choice.episodes_view && parseInt(choice.episodes_view[seasonNo], 10) || 0;
+
+        drawItems.forEach(function (element, index) {
+          var episode = false;
+          if (serial && episodes && episodes.length && !params.similars) {
+            for (var ei = 0; ei < episodes.length; ei++) {
+              if (episodes[ei].episode_number == element.episode) { episode = episodes[ei]; break; }
+            }
+          }
+          var episodeNum = element.episode || index + 1;
+          var title = episode && episode.name ? episode.name : (element.title || ('Серия ' + episodeNum));
+          var hashTimeline = Lampa.Utils.hash(element.season ? [element.season, element.episode, object.movie.original_title].join('') : object.movie.original_title);
+          var hashBehold = Lampa.Utils.hash(element.season ? [element.season, element.episode, object.movie.original_title, element.voice_name].join('') : object.movie.original_title + element.voice_name);
+          var data = { hash_timeline: hashTimeline, hash_behold: hashBehold };
+          element.title = title;
+          element.time = Lampa.Utils.secondsToTime((episode ? episode.runtime : object.movie.runtime) * 60, true);
+          if (element.season) {
+            element.translate_episode_end = self.getLastEpisode(items);
+            element.translate_voice = element.voice_name;
+          }
+          element.timeline = Lampa.Timeline.view(hashTimeline);
+          var isSeen = viewed.indexOf(hashBehold) !== -1;
+          if (isSeen) progressSeen++;
+          var meta = modernMeta(element, episode, serial);
+          var card;
+
+          if (serial) {
+            card = $('<div class="lo-tile selector"><div class="lo-tile__art"><img alt=""><div class="lo-tile__num"></div><div class="lo-tile__line"></div></div><div class="lo-tile__body"><div class="lo-tile__title"></div><div class="lo-tile__meta"></div></div></div>');
+            card.find('.lo-tile__num').text(('0' + episodeNum).slice(-2));
+            card.find('.lo-tile__title').text(title);
+            card.find('.lo-tile__meta').text(meta);
+            var quality = element.max_quality || parseInt(element.quality, 10) || 0;
+            if (quality) card.find('.lo-tile__art').append($('<div class="lo-tile__quality"></div>').text(quality + 'p'));
+            if (element.time) card.find('.lo-tile__art').append($('<div class="lo-tile__time"></div>').text(element.time));
+            var art = modernItemImage(episode);
+            if (art) {
+              var img = card.find('img')[0];
+              img.onload = function () { card.find('.lo-tile__art').addClass('lo-tile__art--loaded'); };
+              img.onerror = function () { img.style.display = 'none'; };
+              img.src = art;
+              images.push(img);
+            } else card.find('img').remove();
+            card.find('.lo-tile__line').append(Lampa.Timeline.render(element.timeline));
+            if (isSeen) {
+              card.addClass('lo-tile--seen');
+              card.find('.lo-tile__art').append('<div class="lo-tile__check"></div>');
+            }
+            if (watchedInSeason && parseInt(watchedInSeason, 10) === parseInt(episodeNum, 10)) {
+              card.addClass('lo-tile--current');
+              focusElement = card;
+            }
+          } else {
+            card = $('<div class="lo-row selector"><div class="lo-row__art"><img alt=""></div><div class="lo-row__body"><div class="lo-row__title"></div><div class="lo-row__meta"></div></div><div class="lo-row__tag"></div></div>');
+            card.find('.lo-row__title').text(element.voice_name || element.title || ('Вариант ' + (index + 1)));
+            card.find('.lo-row__meta').text(meta || 'Фильм');
+            card.find('.lo-row__tag').text((element.max_quality || parseInt(element.quality, 10) || '') + 'p');
+            var movieArt = modernItemImage(null);
+            if (movieArt) card.find('img').attr('src', movieArt); else card.find('img').remove();
+            if (choice.movie_view === hashBehold) {
+              card.addClass('lo-row--current');
+              focusElement = card;
+            }
+          }
+
+          if (!firstElement) firstElement = card;
+          element.mark = function () {
+            viewed = Lampa.Storage.cache('online_view', 5000, []);
+            if (viewed.indexOf(hashBehold) === -1) {
+              viewed.push(hashBehold);
+              Lampa.Storage.set('online_view', viewed);
+              if (serial) {
+                card.addClass('lo-tile--seen');
+                if (!card.find('.lo-tile__check').length) card.find('.lo-tile__art').append('<div class="lo-tile__check"></div>');
+              }
+            }
+            var saved = self.getChoice();
+            if (!serial) saved.movie_view = hashBehold;
+            else saved.episodes_view[element.season] = episodeNum;
+            self.saveChoice(saved);
+            self.watched({
+              balanser: balanser,
+              balanser_name: Lampa.Utils.capitalizeFirstLetter(balanser),
+              voice_id: saved.voice_id,
+              voice_name: saved.voice_name || element.voice_name,
+              episode: element.episode,
+              season: element.season
+            });
+          };
+          element.unmark = function () {
+            viewed = Lampa.Storage.cache('online_view', 5000, []);
+            if (viewed.indexOf(hashBehold) !== -1) {
+              Lampa.Arrays.remove(viewed, hashBehold);
+              Lampa.Storage.set('online_view', viewed);
+              if (Lampa.Manifest.app_digital >= 177) Lampa.Storage.remove('online_view', hashBehold);
+            }
+            card.removeClass('lo-tile--seen').find('.lo-tile__check').remove();
+          };
+          element.timeclear = function () {
+            element.timeline.percent = 0;
+            element.timeline.time = 0;
+            element.timeline.duration = 0;
+            Lampa.Timeline.update(element.timeline);
+          };
+          card.on('hover:enter', function () {
+            if (object.movie.id) Lampa.Favorite.add('history', object.movie, 100);
+            if (params.onEnter) params.onEnter(element, card, data);
+          }).on('hover:focus', function (e) {
+            last = e.target;
+            if (params.onFocus) params.onFocus(element, card, data);
+            scroll.update($(e.target), true);
+          });
+          if (params.onRender) params.onRender(element, card, data);
+          self.contextMenu({
+            html: card,
+            element: element,
+            onFile: function (call) {
+              if (params.onContextMenu) params.onContextMenu(element, card, data, call);
+            },
+            onClearAllMark: function () { drawItems.forEach(function (item) { if (item.unmark) item.unmark(); }); },
+            onClearAllTime: function () { drawItems.forEach(function (item) { if (item.timeclear) item.timeclear(); }); }
+          });
+          grid.append(card);
+        });
+
+        frame.list.append(grid);
+        var total = drawItems.length;
+        if (serial && total) {
+          var progress = $('<div class="lo-progress"><div class="lo-progress__fill"></div></div>');
+          progress.find('.lo-progress__fill').css('width', Math.round(progressSeen / total * 100) + '%');
+          frame.header.after(progress);
+          frame.header.find('.lo-head__status').text(progressSeen + ' / ' + total + ' просмотрено');
+        } else frame.header.find('.lo-head__status').text('Filmix');
+
+        last = focusElement ? focusElement[0] : (firstElement ? firstElement[0] : false);
+        if (last) scroll.update($(last), true);
+        Lampa.Controller.enable('content');
+      });
+    };
+
+    this.empty = function () {
+      var frame = makeModernFrame('FILMIX  •  НЕТ ВИДЕО');
+      addModernSourceChip(frame);
+      addModernSearchChip(frame);
+      frame.list.append('<div class="lo-message"><div class="lo-message__title">Видео не найдено</div><div class="lo-message__text">Для этого названия Filmix не вернул доступных вариантов.</div></div>');
+      last = frame.toolbar.find('.selector')[0] || false;
+      this.loading(false);
+    };
+
+    this.doesNotAnswer = function () {
+      this.reset();
+      var frame = makeModernFrame('FILMIX  •  НЕТ ОТВЕТА');
+      addModernSourceChip(frame);
+      addModernSearchChip(frame);
+      frame.list.append('<div class="lo-message"><div class="lo-message__title">Filmix не ответил</div><div class="lo-message__text">Проверь подключение или попробуй повторить поиск позже.</div></div>');
+      last = frame.toolbar.find('.selector')[0] || false;
+      this.loading(false);
+    };
+
     this.start = function () {
       if (Lampa.Activity.active().activity !== this.activity) return;
 
@@ -1756,7 +2189,7 @@
       type: 'video',
       version: FX_VERSION,
       name: 'Lampa Online — Filmix',
-      description: 'Первая сборка Lampa Online. Filmix — основной источник; авторизация, поиск, сезоны, озвучки и качество.',
+      description: 'Обновлённый интерфейс в стиле Z01 с Filmix в качестве основного источника.',
       component: 'online_fxapi',
       onContextMenu: function onContextMenu(object) {
         return {
@@ -2007,7 +2440,7 @@
       Lampa.Template.add('online_prestige_folder', "<div class=\"online-prestige online-prestige--folder selector\">\n            <div class=\"online-prestige__folder\">\n                <svg viewBox=\"0 0 128 112\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\">\n                    <rect y=\"20\" width=\"128\" height=\"92\" rx=\"13\" fill=\"white\"></rect>\n                    <path d=\"M29.9963 8H98.0037C96.0446 3.3021 91.4079 0 86 0H42C36.5921 0 31.9555 3.3021 29.9963 8Z\" fill=\"white\" fill-opacity=\"0.23\"></path>\n                    <rect x=\"11\" y=\"8\" width=\"106\" height=\"76\" rx=\"13\" fill=\"white\" fill-opacity=\"0.51\"></rect>\n                </svg>\n            </div>\n            <div class=\"online-prestige__body\">\n                <div class=\"online-prestige__head\">\n                    <div class=\"online-prestige__title\">{title}</div>\n                    <div class=\"online-prestige__time\">{time}</div>\n                </div>\n\n                <div class=\"online-prestige__footer\">\n                    <div class=\"online-prestige__info\">{info}</div>\n                </div>\n            </div>\n        </div>");
     }
 
-    var button = "<div class=\"full-start__button selector view--online\" data-subtitle=\"Filmix v".concat(manifest.version, "\">\n        <svg width=\"135\" height=\"147\" viewBox=\"0 0 135 147\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\">\n            <path d=\"M121.5 96.8823C139.5 86.49 139.5 60.5092 121.5 50.1169L41.25 3.78454C23.25 -6.60776 0.750004 6.38265 0.750001 27.1673L0.75 51.9742C4.70314 35.7475 23.6209 26.8138 39.0547 35.7701L94.8534 68.1505C110.252 77.0864 111.909 97.8693 99.8725 109.369L121.5 96.8823Z\" fill=\"currentColor\"/>\n            <path d=\"M63 84.9836C80.3333 94.991 80.3333 120.01 63 130.017L39.75 143.44C22.4167 153.448 0.749999 140.938 0.75 120.924L0.750001 94.0769C0.750002 74.0621 22.4167 61.5528 39.75 71.5602L63 84.9836Z\" fill=\"currentColor\"/>\n        </svg>\n\n        <span>#{title_online}</span>\n    </div>"); // нужна заглушка, а то при страте лампы говорит пусто
+    var button = "<div class=\"full-start__button selector view--online\" data-subtitle=\"Lampa Online v".concat(manifest.version, "\">\n        <svg width=\"135\" height=\"147\" viewBox=\"0 0 135 147\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\">\n            <path d=\"M121.5 96.8823C139.5 86.49 139.5 60.5092 121.5 50.1169L41.25 3.78454C23.25 -6.60776 0.750004 6.38265 0.750001 27.1673L0.75 51.9742C4.70314 35.7475 23.6209 26.8138 39.0547 35.7701L94.8534 68.1505C110.252 77.0864 111.909 97.8693 99.8725 109.369L121.5 96.8823Z\" fill=\"currentColor\"/>\n            <path d=\"M63 84.9836C80.3333 94.991 80.3333 120.01 63 130.017L39.75 143.44C22.4167 153.448 0.749999 140.938 0.75 120.924L0.750001 94.0769C0.750002 74.0621 22.4167 61.5528 39.75 71.5602L63 84.9836Z\" fill=\"currentColor\"/>\n        </svg>\n\n        <span>#{title_online}</span>\n    </div>"); // нужна заглушка, а то при страте лампы говорит пусто
 
     Lampa.Component.add('online_fxapi', component); //то же самое
 
