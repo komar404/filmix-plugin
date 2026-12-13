@@ -1,5 +1,5 @@
 /*
- * Lampa Online — Filmix + Z01 free sources (0.3.1)
+ * Lampa Online — Filmix + Z01 free sources (0.3.2)
  * Filmix remains the default and primary source. Additional sources are
  * discovered from the public Z01 free-source list and can be selected manually.
  * Z01 VIP endpoints, premium hosts, and subscription keys are intentionally
@@ -13,7 +13,7 @@
   window.lampa_online_hybrid = true;
 
   var LOG_TAG = 'Lampa Online';
-  var FX_VERSION = '0.3.1';
+  var FX_VERSION = '0.3.2';
   var FX_PROXY_DEFAULT = 'https://cors.jacred.stream/';
   var REQUEST_TIMEOUT = 10000;
   var HOST_TIMEOUT = 4000;
@@ -1342,27 +1342,53 @@
       return absolute(map[chosen], currentRequest) || item.url || '';
     }
 
+    function mergeZ01Headers(itemHeaders, responseHeaders) {
+      var headers = z01FreeHeaders();
+      [itemHeaders, responseHeaders].forEach(function (source) {
+        Object.keys(source || {}).forEach(function (key) {
+          headers[key] = source[key];
+        });
+      });
+      return headers;
+    }
+
     function requestJson(url, done, failed, retried) {
       var net = new Lampa.Reguest();
       net.timeout(20000);
-      net.native(z01AccountUrl(url), function (json) {
-        if (json && json.rch) {
+      // Some free providers return JSON, while endpoints such as
+      // /lite/cdnvideohub/video.m3u8 may return a plain HLS manifest.
+      // Read text first and decode JSON ourselves to support both formats.
+      net.native(z01AccountUrl(url), function (response) {
+        if (typeof response === 'string') {
+          var body = response.replace(/^\uFEFF/, '').trim();
+          if (/^#EXTM3U(?:\r?\n|$)/i.test(body)) {
+            done({
+              url: url,
+              headers: mergeZ01Headers(),
+              direct_manifest: true
+            });
+            return;
+          }
+          try { response = JSON.parse(body); } catch (e) {
+            response = { raw_text: body };
+          }
+        }
+        // Text mode is needed for HLS endpoints, but JSON-wrapped RCH replies
+        // must still follow the same registration/retry flow as regular Z01.
+        if (response && typeof response === 'object' && response.rch) {
           if (retried) {
             if (failed) failed('RCH повторно не разрешил ссылку');
             return;
           }
-          z01EnsureRch(json, function () {
+          z01EnsureRch(response, function () {
             requestJson(url, done, failed, true);
           }, failed);
           return;
         }
-        if (typeof json === 'string') {
-          try { json = JSON.parse(json); } catch (e) {}
-        }
-        done(json || {});
+        done(response || {});
       }, function (error) {
         if (failed) failed(error);
-      }, false, { dataType: 'json', headers: z01FreeHeaders() });
+      }, false, { dataType: 'text', headers: z01FreeHeaders() });
     }
 
     function resolveFile(item, done, retried) {
@@ -1370,7 +1396,7 @@
         var playUrl = selectedQualityUrl(item);
         done(playUrl ? {
           url: playUrl,
-          headers: item.headers || {},
+          headers: mergeZ01Headers(item.headers),
           quality: parseQualityMap(item),
           subtitles: item.subtitles,
           segments: item.segments,
@@ -1380,7 +1406,7 @@
         return;
       }
       if (item.method === 'call' && item.stream && (Lampa.Storage.field('player') !== 'inner' || Lampa.Platform.is('apple'))) {
-        done({ url: absolute(item.stream, currentRequest), headers: item.headers || {}, quality: parseQualityMap(item) });
+        done({ url: absolute(item.stream, currentRequest), headers: mergeZ01Headers(item.headers), quality: parseQualityMap(item) });
         return;
       }
       if (!item.url) {
@@ -1388,11 +1414,42 @@
         return;
       }
       requestJson(item.url, function (json) {
-        if (json && json.url) {
+        var resolvedUrl = json && (json.url || json.stream || json.hlsUrl);
+        var sources = json && json.sources;
+        var resolvedQuality = json && json.quality;
+
+        // CdnVideoHub-style responses expose named quality URLs instead of `url`.
+        if (!resolvedUrl && sources && typeof sources === 'object') {
+          var wanted = parseInt(Lampa.Storage.field('video_quality_default'), 10) || 1080;
+          var cvh = [
+            { key: 'mpegFullHdUrl', quality: 1080 },
+            { key: 'mpegHighUrl', quality: 720 },
+            { key: 'mpegMediumUrl', quality: 480 },
+            { key: 'mpegLowUrl', quality: 360 },
+            { key: 'mpegLowestUrl', quality: 240 },
+            { key: 'mpegTinyUrl', quality: 144 }
+          ];
+          var preferred = cvh.filter(function (entry) { return entry.quality <= wanted && sources[entry.key]; })[0];
+          var fallback = cvh.filter(function (entry) { return !!sources[entry.key]; })[0];
+          var selected = preferred || fallback;
+          resolvedUrl = (selected && sources[selected.key]) || sources.hlsUrl || sources.dashUrl || '';
+          if (selected && !resolvedQuality) {
+            resolvedQuality = {};
+            resolvedQuality[selected.quality + 'p'] = resolvedUrl;
+          } else if (sources.hlsUrl && !resolvedQuality) {
+            resolvedQuality = { 'HLS': sources.hlsUrl };
+          }
+        }
+
+        // If the resolver returned a raw manifest, requestJson has mapped its URL
+        // back to the original endpoint and flagged it as a direct HLS stream.
+        if (!resolvedUrl && json && json.direct_manifest) resolvedUrl = json.url;
+
+        if (resolvedUrl) {
           done({
-            url: absolute(json.url, item.url),
-            headers: json.headers || item.headers || {},
-            quality: json.quality || parseQualityMap(item),
+            url: absolute(resolvedUrl, item.url),
+            headers: mergeZ01Headers(item.headers, json.headers),
+            quality: resolvedQuality || parseQualityMap(item),
             subtitles: json.subtitles || item.subtitles,
             segments: json.segments || item.segments,
             hls_manifest_timeout: json.hls_manifest_timeout || item.hls_manifest_timeout,
@@ -1400,7 +1457,7 @@
             vast: json.vast
           });
         } else done(false);
-      }, function () { done(false); }, retried);
+      }, function (error) { done(false, error); }, retried);
     }
 
     function playItem(item, resolved, allItems) {
@@ -1413,7 +1470,7 @@
           title: entry.title || entry.text || 'Видео',
           url: url,
           quality: quality,
-          headers: resolvedEntry && resolvedEntry.headers ? resolvedEntry.headers : (entry.headers || {}),
+          headers: mergeZ01Headers(entry.headers, resolvedEntry && resolvedEntry.headers),
           subtitles: resolvedEntry && resolvedEntry.subtitles ? resolvedEntry.subtitles : entry.subtitles,
           segments: resolvedEntry && resolvedEntry.segments ? resolvedEntry.segments : entry.segments,
           hls_manifest_timeout: resolvedEntry && resolvedEntry.hls_manifest_timeout,
@@ -1576,7 +1633,7 @@
           onEnter: function (item) {
             resolveFile(item, function (resolved) {
               if (resolved && resolved.url) playItem(item, resolved, currentItems);
-              else Lampa.Noty.show('Z01: источник не смог разрешить ссылку');
+              else Lampa.Noty.show('Z01: не удалось разрешить ссылку этого источника. Проверьте доступность его CDN.');
             });
           },
           onContextMenu: function (item, html, data, call) {
