@@ -1,10 +1,10 @@
 /*
- * Lampa Online — Filmix core with Z01-inspired interface (0.2.2)
- * Based on the Filmix FX source supplied by the user.
- * Filmix remains the primary connected source. The interface is rebuilt in a
- * Z01-inspired style; additional free sources are not integrated in this build.
- * Z01 VIP endpoints/features are not included.
- * API GET requests try all configured Filmix hosts and remember the working host.
+ * Lampa Online — Filmix + Z01 free sources (0.3.0)
+ * Filmix remains the default and primary source. Additional sources are
+ * discovered from the public Z01 free-source list and can be selected manually.
+ * Z01 VIP endpoints, premium hosts, and subscription keys are intentionally
+ * excluded. Z01 RCH requests are bridged without remote eval/evalrun execution.
+ * Filmix API, account and playback core are retained from stable 0.2.2.
  */
 (function () {
   'use strict';
@@ -13,7 +13,7 @@
   window.lampa_online_hybrid = true;
 
   var LOG_TAG = 'Lampa Online';
-  var FX_VERSION = '0.2.2';
+  var FX_VERSION = '0.3.0';
   var FX_PROXY_DEFAULT = 'https://cors.jacred.stream/';
   var REQUEST_TIMEOUT = 10000;
   var HOST_TIMEOUT = 4000;
@@ -470,6 +470,343 @@
     };
   }
 
+  /* ---------------------------------------------------------------------
+   * Z01 FREE SOURCE DISCOVERY
+   * Only the public lite/events + lifeevents API is used here. No premium
+   * server, paid-provider credentials, VIP catalog entries, or subscription endpoints.
+   * --------------------------------------------------------------------- */
+  var Z01_FREE_HOSTS = ['s1.z01.online', 's2.z01.online', 's3.z01.online', 'z01.online'];
+  var z01_free_cache = {};
+  var z01_free_base = Lampa.Storage.get('lampa_online_z01_host', '');
+  var z01_rch_state = null;
+
+  function z01ProtocolList() {
+    var protocol = Lampa.Utils && Lampa.Utils.protocol ? Lampa.Utils.protocol() : ((window.location && window.location.protocol === 'https:') ? 'https://' : 'http://');
+    if (protocol !== 'https://' && protocol !== 'http://') protocol = 'http://';
+    var bases = [];
+    function add(proto, host) {
+      var base = proto + host + '/';
+      if (bases.indexOf(base) === -1) bases.push(base);
+    }
+    if (z01_free_base) bases.push(z01_free_base);
+    Z01_FREE_HOSTS.forEach(function (host) { add(protocol, host); });
+    if (protocol === 'https://') Z01_FREE_HOSTS.forEach(function (host) { add('http://', host); });
+    return bases;
+  }
+
+  function z01ResolveUrl(url, base) {
+    url = String(url || '');
+    if (!url) return '';
+    if (/^https?:\/\//i.test(url)) return url;
+    var origin = String(base || z01_free_base || '').match(/^(https?:\/\/[^/]+)\//i);
+    if (url.charAt(0) === '/' && origin) return origin[1] + url;
+    if (base) return String(base).replace(/\/$/, '') + '/' + url.replace(/^\//, '');
+    return url;
+  }
+
+  function z01AccountUrl(url) {
+    url = String(url || '');
+    var params = [];
+    var email = Lampa.Storage.get('account_email', '');
+    var uid = Lampa.Storage.get('lampac_unic_id', '');
+    var nws = z01_rch_state && z01_rch_state.connectionId;
+    if (email && url.indexOf('account_email=') === -1) params.push('account_email=' + encodeURIComponent(email));
+    if (uid && url.indexOf('uid=') === -1) params.push('uid=' + encodeURIComponent(uid));
+    if (nws && url.indexOf('nws_id=') === -1) params.push('nws_id=' + encodeURIComponent(nws));
+    if (!params.length) return url;
+    return url + (url.indexOf('?') >= 0 ? '&' : '?') + params.join('&');
+  }
+
+  // Z01's regular transport may use this shared AES header. No premium key is read or sent.
+  function z01FreeHeaders() {
+    var headers = {};
+    var aesKey = Lampa.Storage.get('aesgcmkey', '');
+    if (aesKey) headers['X-Kit-AesGcm'] = aesKey;
+    return headers;
+  }
+
+  function z01MovieParams(url, movie, query, clarification, similar) {
+    var params = [];
+    var email = Lampa.Storage.get('account_email', '');
+    params.push('id=' + encodeURIComponent(movie.id || ''));
+    if (movie.imdb_id) params.push('imdb_id=' + encodeURIComponent(movie.imdb_id));
+    if (movie.kinopoisk_id) params.push('kinopoisk_id=' + encodeURIComponent(movie.kinopoisk_id));
+    if (movie.tmdb_id) params.push('tmdb_id=' + encodeURIComponent(movie.tmdb_id));
+    params.push('title=' + encodeURIComponent(query || movie.title || movie.name || ''));
+    params.push('original_title=' + encodeURIComponent(movie.original_title || movie.original_name || ''));
+    params.push('serial=' + (movie.name ? '1' : '0'));
+    params.push('original_language=' + encodeURIComponent(movie.original_language || ''));
+    params.push('year=' + encodeURIComponent(String(movie.release_date || movie.first_air_date || '0000').slice(0, 4)));
+    params.push('source=' + encodeURIComponent(movie.source || 'tmdb'));
+    params.push('clarification=' + (clarification ? '1' : '0'));
+    params.push('similar=' + (similar ? 'true' : 'false'));
+    params.push('rchtype=' + (Lampa.Platform.is('android') ? 'apk' : (Lampa.Platform.is('tizen') ? 'cors' : 'web')));
+    if (email) params.push('cub_id=' + Lampa.Utils.hash(email));
+    return url + (url.indexOf('?') >= 0 ? '&' : '?') + params.join('&');
+  }
+
+  function z01SourceKey(item) {
+    var raw = item.balanser || String(item.name || '').split(' ')[0] || 'source';
+    return 'z01_' + String(raw).toLowerCase().replace(/[^a-z0-9_-]+/g, '_');
+  }
+
+  function z01IsFreeSource(item) {
+    var name = String(item && item.name || '');
+    var key = String(item && item.balanser || '');
+    if (!item || !item.url || item.vip === true || item.premium === true) return false;
+    if (/\bvip\b|premium|премиум|платн|подписк/i.test(name + ' ' + key)) return false;
+    if (/prem(?:ium)?\d?\.z01\.online/i.test(String(item.url))) return false;
+    return item.show !== false;
+  }
+
+  function z01NormalizeSources(list, base) {
+    var out = [];
+    var used = {};
+    (list || []).forEach(function (item) {
+      if (!z01IsFreeSource(item)) return;
+      var key = z01SourceKey(item);
+      if (used[key]) key += '_' + out.length;
+      used[key] = true;
+      out.push({
+        key: key,
+        name: String(item.name || item.balanser || 'Z01 источник'),
+        url: z01ResolveUrl(item.url, base),
+        base: base,
+        show: true
+      });
+    });
+    return out;
+  }
+
+  function z01DiscoverSources(movie, callback, onError, query, clarification) {
+    var cacheKey = String(movie.id || '') + ':' + String(query || movie.original_title || movie.original_name || movie.title || '');
+    var cached = z01_free_cache[cacheKey];
+    if (cached && Date.now() - cached.time < 60000) {
+      callback(cached.items.slice());
+      return;
+    }
+
+    var bases = z01ProtocolList();
+    var baseIndex = 0;
+    var finished = false;
+
+    function failAll(error) {
+      if (finished) return;
+      finished = true;
+      if (onError) onError(error || 'Z01: не удалось получить список бесплатных источников');
+    }
+
+    function accept(list, base) {
+      var normalized = z01NormalizeSources(list, base);
+      if (!normalized.length) return false;
+      z01_free_base = base;
+      Lampa.Storage.set('lampa_online_z01_host', base);
+      z01_free_cache[cacheKey] = { time: Date.now(), items: normalized };
+      if (Lampa.Manifest && Lampa.Manifest.app_digital >= 177 && Lampa.Storage.sync) {
+        normalized.forEach(function (info) { Lampa.Storage.sync('online_choice_' + info.key, 'object_object'); });
+      }
+      finished = true;
+      callback(normalized.slice());
+      return true;
+    }
+
+    function pollLife(base, memkey, attempt, accumulated) {
+      if (finished) return;
+      accumulated = accumulated || {};
+      var net = new Lampa.Reguest();
+      var pollUrl = z01MovieParams(base + 'lifeevents?memkey=' + encodeURIComponent(memkey || ''), movie, query || movie.title || movie.name || '', !!clarification, false);
+      net.timeout(5000);
+      net.silent(z01AccountUrl(pollUrl), function (json) {
+        var online = json && Array.isArray(json.online) ? json.online : [];
+        var normalized = z01NormalizeSources(online, base);
+        normalized.forEach(function (item) { accumulated[item.key] = item; });
+        var collected = Object.keys(accumulated).map(function (key) { return accumulated[key]; });
+
+        // The life endpoint can reveal providers in batches. Collect a few rounds,
+        // but finish immediately when the server declares the list ready.
+        if (json && json.ready) {
+          if (accept(collected, base)) return;
+          return tryNextBase('Z01: бесплатные источники не найдены');
+        }
+        if (attempt >= 5 && collected.length) {
+          if (accept(collected, base)) return;
+        }
+        if (attempt >= 14) {
+          if (collected.length && accept(collected, base)) return;
+          return tryNextBase('Z01: ожидание источников завершилось без результата');
+        }
+        setTimeout(function () { pollLife(base, memkey, attempt + 1, accumulated); }, 1000);
+      }, function () {
+        if (attempt >= 14) {
+          var collected = Object.keys(accumulated).map(function (key) { return accumulated[key]; });
+          if (collected.length && accept(collected, base)) return;
+          return tryNextBase('Z01: сервер не ответил на lifeevents');
+        }
+        setTimeout(function () { pollLife(base, memkey, attempt + 1, accumulated); }, 1000);
+      }, false, { dataType: 'json', headers: z01FreeHeaders() });
+    }
+
+    function tryNextBase(lastError) {
+      if (finished) return;
+      if (baseIndex >= bases.length) return failAll(lastError);
+      var base = bases[baseIndex++];
+      var net = new Lampa.Reguest();
+      var url = z01MovieParams(base + 'lite/events?life=true', movie, query || movie.title || movie.name || '', !!clarification, false);
+      net.timeout(15000);
+      net.silent(z01AccountUrl(url), function (json) {
+        if (Array.isArray(json)) {
+          if (!accept(json, base)) tryNextBase('Z01: в ответе нет доступных бесплатных источников');
+          return;
+        }
+        if (json && json.life) {
+          pollLife(base, json.memkey || '', 0);
+          return;
+        }
+        var list = json && Array.isArray(json.online) ? json.online : [];
+        if (!accept(list, base)) tryNextBase('Z01: сервер вернул пустой список');
+      }, function (error) {
+        tryNextBase(error || 'Z01: ошибка подключения');
+      }, false, { dataType: 'json', headers: z01FreeHeaders() });
+    }
+
+    tryNextBase('Z01: серверы недоступны');
+  }
+
+  function z01SendRchResult(client, rchId, uri, payload) {
+    if (!client || !client.url || typeof $ === 'undefined' || !$.ajax) {
+      if (client && client.invoke) client.invoke('RchResult', rchId, '');
+      return;
+    }
+    var origin = client.url.replace(/^ws(s?):\/\/([^\/?#]+).*/, 'http$1://$2');
+    $.ajax({
+      url: origin + '/rch/' + uri + '?id=' + encodeURIComponent(rchId),
+      type: 'POST',
+      data: payload,
+      async: true,
+      cache: false,
+      contentType: false,
+      processData: false,
+      error: function () { try { client.invoke('RchResult', rchId, ''); } catch (e) {} }
+    });
+  }
+
+  function z01EnsureRch(rchJson, callback, onError) {
+    if (!rchJson || !rchJson.nws) {
+      if (onError) onError('Z01: сервер вернул неполные данные RCH');
+      return;
+    }
+    if (z01_rch_state && z01_rch_state.ready) {
+      callback();
+      return;
+    }
+    if (z01_rch_state && z01_rch_state.connecting) {
+      z01_rch_state.waiters.push({ done: callback, fail: onError });
+      return;
+    }
+
+    var state = z01_rch_state = {
+      connecting: true,
+      ready: false,
+      waiters: [{ done: callback, fail: onError }],
+      connectionId: '',
+      client: null
+    };
+
+    function failRch(message) {
+      if (!state.connecting) return;
+      clearTimeout(state.timer);
+      state.connecting = false;
+      state.ready = false;
+      var waiters = state.waiters.splice(0);
+      waiters.forEach(function (waiter) {
+        if (waiter.fail) {
+          try { waiter.fail(message); } catch (e) {}
+        }
+      });
+    }
+
+    state.timer = setTimeout(function () {
+      failRch('Истекло время ожидания подключения Z01 RCH');
+    }, 15000);
+
+    function connect() {
+      if (!state.connecting) return;
+      if (typeof NativeWsClient === 'undefined') {
+        if (document.getElementById('lampa-online-z01-rch-lib')) return;
+        var script = document.createElement('script');
+        script.id = 'lampa-online-z01-rch-lib';
+        script.src = 'https://z01.online/js/nws-client-es5.js?v03022026';
+        script.onload = function () {
+          if (typeof NativeWsClient === 'undefined') failRch('Библиотека Z01 RCH загружена, но не предоставила транспорт');
+          else connect();
+        };
+        script.onerror = function () { failRch('Не удалось загрузить транспорт Z01 RCH'); };
+        document.head.appendChild(script);
+        return;
+      }
+
+      try {
+        var client = new NativeWsClient(rchJson.nws, { autoReconnect: false });
+        state.client = client;
+        client.on('Connected', function (connectionId) {
+          if (!state.connecting) return;
+          state.connectionId = connectionId || '';
+          client.invoke('RchRegistry', {
+            version: 154,
+            host: window.location ? window.location.host : '',
+            rchtype: Lampa.Platform.is('android') ? 'apk' : (Lampa.Platform.is('tizen') ? 'cors' : 'web'),
+            apkVersion: 0,
+            player: Lampa.Storage.field('player'),
+            account_email: Lampa.Storage.get('account_email', ''),
+            unic_id: Lampa.Storage.get('lampac_unic_id', ''),
+            profile_id: Lampa.Storage.get('lampac_profile_id', ''),
+            token: ''
+          });
+        });
+        client.on('RchRegistry', function () {
+          if (!state.connecting) return;
+          clearTimeout(state.timer);
+          state.ready = true;
+          state.connecting = false;
+          var waiters = state.waiters.splice(0);
+          waiters.forEach(function (waiter) {
+            if (waiter.done) { try { waiter.done(); } catch (e) {} }
+          });
+        });
+        client.on('RchClient', function (rchId, url, data, headers, returnHeaders) {
+          // Do not execute server-sent eval/evalrun commands. Only proxy ordinary HTTP(S) requests.
+          if (url === 'eval' || url === 'evalrun' || !/^https?:\/\//i.test(String(url || ''))) {
+            z01SendRchResult(client, rchId, 'result', '');
+            return;
+          }
+          var net = new Lampa.Reguest();
+          net.timeout(8000);
+          var requestHeaders = z01FreeHeaders();
+          Object.keys(headers || {}).forEach(function (key) { requestHeaders[key] = headers[key]; });
+          net.native(url, function (result) {
+            if (Lampa.Arrays.isObject(result) || Lampa.Arrays.isArray(result)) result = JSON.stringify(result);
+            z01SendRchResult(client, rchId, 'result', result == null ? '' : String(result));
+          }, function () {
+            z01SendRchResult(client, rchId, 'result', '');
+          }, data, { dataType: 'text', timeout: 8000, headers: requestHeaders, returnHeaders: returnHeaders });
+        });
+        client.on('Closed', function () {
+          if (z01_rch_state === state) state.ready = false;
+          if (state.connecting) failRch('Соединение Z01 RCH закрыто до завершения подключения');
+        });
+        client.on('Error', function () {
+          if (z01_rch_state === state) state.ready = false;
+          if (state.connecting) failRch('Ошибка соединения Z01 RCH');
+        });
+        client.connect();
+      } catch (e) {
+        failRch('Не удалось открыть соединение Z01 RCH');
+      }
+    }
+
+    connect();
+  }
+
   function fxapi(component, _object) {
     var network = new Lampa.Reguest();
     var catalog = null;
@@ -922,6 +1259,433 @@
     }
   }
 
+  /* ---------------------------------------------------------------------
+   * Z01 FREE PROVIDER ADAPTER
+   * Adapts the public HTML response format into the same draw/play contract
+   * used by Filmix. No premium headers or VIP resolution is included.
+   * --------------------------------------------------------------------- */
+  function z01FreeSource(component, _object, provider) {
+    var network = new Lampa.Reguest();
+    var object = _object;
+    var choice = emptyChoice();
+    var seasonOptions = [];
+    var voiceOptions = [];
+    var seasonPinned = false;
+    var voicePinned = false;
+    var currentItems = [];
+    var currentRequest = '';
+    var requestGeneration = 0;
+    var destroyed = false;
+    var sourceName = provider && provider.name || 'Z01';
+
+    function absolute(url, base) {
+      return z01ResolveUrl(url, base || currentRequest || (provider && provider.url));
+    }
+
+    function parseData(node) {
+      var raw = $(node).attr('data-json') || '{}';
+      var data = {};
+      try { data = JSON.parse(raw); } catch (e) { data = {}; }
+      var season = $(node).attr('s');
+      var episode = $(node).attr('e');
+      if (season && data.season == null) data.season = parseInt(season, 10);
+      if (episode && data.episode == null) data.episode = parseInt(episode, 10);
+      var label = $.trim($(node).text() || '');
+      if (label) data.text = label;
+      if (!object.movie.name && label) {
+        if (/\d+p/i.test(label)) {
+          if (!data.quality) data.quality = {};
+          if (!data.quality[label] && data.url) data.quality[label] = data.url;
+          data.text = object.movie.title || object.movie.original_title || label;
+        } else if (label === 'По умолчанию') {
+          data.text = object.movie.title || object.movie.original_title || label;
+        }
+      }
+      data.active = $(node).hasClass('active');
+      if (data.url) data.url = absolute(data.url, currentRequest);
+      if (data.stream) data.stream = absolute(data.stream, currentRequest);
+      return data;
+    }
+
+    function parseQualityMap(item) {
+      var map = item.z01QualityMap || item.quality;
+      if (!map || typeof map !== 'object') return {};
+      return map;
+    }
+
+    function highestQuality(map) {
+      var values = [];
+      Object.keys(map || {}).forEach(function (key) {
+        var q = parseInt(String(key).replace(/[^0-9]/g, ''), 10);
+        if (!isNaN(q)) values.push(q);
+      });
+      return values.length ? Math.max.apply(null, values) : 0;
+    }
+
+    function selectedQualityUrl(item) {
+      var map = parseQualityMap(item);
+      var keys = Object.keys(map);
+      if (!keys.length) return item.stream || item.url || '';
+      var wanted = parseInt(Lampa.Storage.field('video_quality_default'), 10);
+      var chosen = '';
+      keys.forEach(function (key) {
+        var q = parseInt(String(key).replace(/[^0-9]/g, ''), 10);
+        if (q === wanted) chosen = key;
+      });
+      if (!chosen) {
+        keys.sort(function (a, b) {
+          return parseInt(String(b).replace(/[^0-9]/g, ''), 10) - parseInt(String(a).replace(/[^0-9]/g, ''), 10);
+        });
+        chosen = keys[0];
+      }
+      return absolute(map[chosen], currentRequest) || item.url || '';
+    }
+
+    function requestJson(url, done, failed, retried) {
+      var net = new Lampa.Reguest();
+      net.timeout(20000);
+      net.native(z01AccountUrl(url), function (json) {
+        if (json && json.rch) {
+          if (retried) {
+            if (failed) failed('RCH повторно не разрешил ссылку');
+            return;
+          }
+          z01EnsureRch(json, function () {
+            requestJson(url, done, failed, true);
+          }, failed);
+          return;
+        }
+        if (typeof json === 'string') {
+          try { json = JSON.parse(json); } catch (e) {}
+        }
+        done(json || {});
+      }, function (error) {
+        if (failed) failed(error);
+      }, false, { dataType: 'json', headers: z01FreeHeaders() });
+    }
+
+    function resolveFile(item, done, retried) {
+      if (item.method === 'play') {
+        var playUrl = selectedQualityUrl(item);
+        done(playUrl ? {
+          url: playUrl,
+          headers: item.headers || {},
+          quality: parseQualityMap(item),
+          subtitles: item.subtitles,
+          segments: item.segments,
+          hls_manifest_timeout: item.hls_manifest_timeout,
+          subtitles_call: item.subtitles_call
+        } : false);
+        return;
+      }
+      if (item.method === 'call' && item.stream && (Lampa.Storage.field('player') !== 'inner' || Lampa.Platform.is('apple'))) {
+        done({ url: absolute(item.stream, currentRequest), headers: item.headers || {}, quality: parseQualityMap(item) });
+        return;
+      }
+      if (!item.url) {
+        done(false);
+        return;
+      }
+      requestJson(item.url, function (json) {
+        if (json && json.url) {
+          done({
+            url: absolute(json.url, item.url),
+            headers: json.headers || item.headers || {},
+            quality: json.quality || parseQualityMap(item),
+            subtitles: json.subtitles || item.subtitles,
+            segments: json.segments || item.segments,
+            hls_manifest_timeout: json.hls_manifest_timeout || item.hls_manifest_timeout,
+            subtitles_call: json.subtitles_call || item.subtitles_call,
+            vast: json.vast
+          });
+        } else done(false);
+      }, function () { done(false); }, retried);
+    }
+
+    function playItem(item, resolved, allItems) {
+      var playlist = [];
+      var first = null;
+      function makeEntry(entry, resolvedEntry) {
+        var quality = resolvedEntry && resolvedEntry.quality ? resolvedEntry.quality : parseQualityMap(entry);
+        var url = resolvedEntry && resolvedEntry.url ? resolvedEntry.url : selectedQualityUrl(entry);
+        var play = {
+          title: entry.title || entry.text || 'Видео',
+          url: url,
+          quality: quality,
+          headers: resolvedEntry && resolvedEntry.headers ? resolvedEntry.headers : (entry.headers || {}),
+          subtitles: resolvedEntry && resolvedEntry.subtitles ? resolvedEntry.subtitles : entry.subtitles,
+          segments: resolvedEntry && resolvedEntry.segments ? resolvedEntry.segments : entry.segments,
+          hls_manifest_timeout: resolvedEntry && resolvedEntry.hls_manifest_timeout,
+          timeline: entry.timeline,
+          callback: entry.mark,
+          season: entry.season,
+          episode: entry.episode,
+          voice_name: entry.voice_name,
+          thumbnail: entry.thumbnail,
+          isonline: true
+        };
+        if (resolvedEntry && resolvedEntry.subtitles_call) play.subtitles_call = resolvedEntry.subtitles_call;
+        if (resolvedEntry && resolvedEntry.vast && resolvedEntry.vast.url) {
+          play.vast_url = resolvedEntry.vast.url;
+          play.vast_msg = resolvedEntry.vast.msg;
+        }
+        return play;
+      }
+
+      allItems.forEach(function (entry) {
+        if (entry === item) {
+          first = makeEntry(entry, resolved);
+          playlist.push(first);
+        } else if (entry.method === 'call') {
+          var cell = makeEntry(entry, entry.stream ? { url: absolute(entry.stream, currentRequest) } : false);
+          if (!cell.url) {
+            cell.url = function (next) {
+              resolveFile(entry, function (file) {
+                if (file && file.url) {
+                  var replacement = makeEntry(entry, file);
+                  Object.keys(replacement).forEach(function (key) { cell[key] = replacement[key]; });
+                  if (entry.mark) entry.mark();
+                } else cell.url = '';
+                next();
+              });
+            };
+          }
+          playlist.push(cell);
+        } else playlist.push(makeEntry(entry, false));
+      });
+
+      if (!first) first = makeEntry(item, resolved);
+      if (!first.url) first.url = resolved.url;
+      if (playlist.length > 1) first.playlist = playlist;
+      if (!first.url) {
+        Lampa.Noty.show('Z01: не удалось получить ссылку на видео');
+        return;
+      }
+      Lampa.Player.play(first);
+      if (Lampa.Player.playlist) Lampa.Player.playlist(playlist);
+      if (resolved.subtitles_call) {
+        var subNet = new Lampa.Reguest();
+        subNet.silent(z01AccountUrl(resolved.subtitles_call), function (subs) { Lampa.Player.subtitles(subs); }, function () {}, false, { dataType: 'json', headers: z01FreeHeaders() });
+      }
+      if (item.mark) item.mark();
+      Lampa.Storage.set('active_balanser', provider.key);
+    }
+
+    function makePlayable(raw, index) {
+      var map = raw.quality && typeof raw.quality === 'object' ? raw.quality : {};
+      var quality = highestQuality(map);
+      var method = raw.method || (raw.stream ? 'play' : 'call');
+      return {
+        title: raw.text || raw.title || ('Серия ' + (raw.episode || index + 1)),
+        text: raw.text || raw.title || '',
+        url: absolute(raw.url || '', currentRequest),
+        stream: absolute(raw.stream || '', currentRequest),
+        method: method,
+        season: raw.season ? parseInt(raw.season, 10) : undefined,
+        episode: raw.episode ? parseInt(raw.episode, 10) : undefined,
+        voice_name: choice.voice_name || (voiceOptions[choice.voice] && voiceOptions[choice.voice].text) || sourceName,
+        quality: quality ? quality + 'p' : '',
+        max_quality: quality,
+        qualitys: map,
+        z01QualityMap: map,
+        headers: raw.headers || {},
+        subtitles: raw.subtitles,
+        segments: raw.segments,
+        thumbnail: raw.thumbnail || raw.img,
+        info: raw.info || choice.voice_name || sourceName,
+        raw: raw
+      };
+    }
+
+    function readHtml(html, requestUrl) {
+      var root = $('<div></div>').html(String(html || ''));
+      var rawItems = [];
+      var rawButtons = [];
+      root.find('.videos__item').each(function () { rawItems.push(parseData(this)); });
+      root.find('.videos__button').each(function () { rawButtons.push(parseData(this)); });
+
+      function isSeason(text) {
+        return /(?:сезон|season|сез\.?\s*\d)/i.test(String(text || ''));
+      }
+      var seasons = rawButtons.filter(function (button) { return isSeason(button.text); });
+      var voices = rawButtons.filter(function (button) { return !isSeason(button.text); });
+
+      if (seasons.length > 1) {
+        seasonOptions = seasons.map(function (entry) { return { text: entry.text, url: entry.url, active: entry.active }; });
+        if (choice.season >= seasonOptions.length) choice.season = 0;
+        var activeSeason = -1;
+        for (var si = 0; si < seasons.length; si++) if (seasons[si].active) { activeSeason = si; break; }
+        if (activeSeason >= 0) {
+          choice.season = activeSeason;
+          seasonPinned = true;
+        } else if (!seasonPinned) {
+          seasonPinned = true;
+          if (seasonOptions[choice.season] && seasonOptions[choice.season].url) {
+            component.filter({ season: seasonOptions.map(function (s) { return s.text; }), voice: [] }, choice);
+            component.saveChoice(choice, provider.key);
+            return request(seasonOptions[choice.season].url);
+          }
+        }
+        component.filter({ season: seasonOptions.map(function (s) { return s.text; }), voice: [] }, choice);
+      }
+
+      if (voices.length) {
+        voiceOptions = voices.map(function (entry) { return { text: entry.text, url: entry.url, active: entry.active }; });
+        var wantedVoice = -1;
+        if (choice.voice_name) {
+          for (var vi = 0; vi < voiceOptions.length; vi++) if (voiceOptions[vi].text === choice.voice_name) { wantedVoice = vi; break; }
+        }
+        var activeVoice = -1;
+        for (var ai = 0; ai < voices.length; ai++) if (voices[ai].active) { activeVoice = ai; break; }
+        if (activeVoice >= 0) {
+          wantedVoice = activeVoice;
+          voicePinned = true;
+        } else if (wantedVoice < 0) wantedVoice = Math.max(0, Math.min(choice.voice || 0, voiceOptions.length - 1));
+        choice.voice = wantedVoice;
+        choice.voice_name = voiceOptions[wantedVoice] ? voiceOptions[wantedVoice].text : '';
+        component.filter({
+          season: seasonOptions.map(function (s) { return s.text; }),
+          voice: voiceOptions.map(function (v) { return v.text; })
+        }, choice);
+        if (!voicePinned && voiceOptions[wantedVoice] && voiceOptions[wantedVoice].url) {
+          voicePinned = true;
+          component.saveChoice(choice, provider.key);
+          return request(voiceOptions[wantedVoice].url);
+        }
+      } else {
+        voiceOptions = [];
+        choice.voice = 0;
+        choice.voice_name = '';
+        component.filter({ season: seasonOptions.map(function (s) { return s.text; }), voice: [] }, choice);
+      }
+
+      var similars = rawItems.filter(function (entry) { return entry.similar; }).map(function (entry) {
+        entry.title = entry.text || entry.title || 'Похожий вариант';
+        entry.poster = entry.img || entry.poster || '';
+        entry.year = entry.year || entry.start_date || '';
+        entry.url = absolute(entry.url, currentRequest);
+        return entry;
+      });
+      var links = rawItems.filter(function (entry) { return entry.method === 'link' && !entry.similar; });
+      var videos = rawItems.filter(function (entry) { return entry.method === 'play' || entry.method === 'call'; });
+
+      if (videos.length) {
+        currentItems = videos.map(makePlayable);
+        component.draw(currentItems, {
+          onEnter: function (item) {
+            resolveFile(item, function (resolved) {
+              if (resolved && resolved.url) playItem(item, resolved, currentItems);
+              else Lampa.Noty.show('Z01: источник не смог разрешить ссылку');
+            });
+          },
+          onContextMenu: function (item, html, data, call) {
+            resolveFile(item, function (resolved) {
+              if (resolved && resolved.url) call({ file: resolved.url, quality: resolved.quality || parseQualityMap(item) });
+              else Lampa.Noty.show('Z01: ссылка недоступна');
+            });
+          }
+        });
+        return;
+      }
+
+      if (similars.length) {
+        component.similars(similars);
+        component.loading(false);
+        return;
+      }
+
+      if (links.length === 1 && links[0].url) {
+        return request(links[0].url);
+      }
+      if (links.length > 1) {
+        seasonOptions = links.map(function (entry) { return { text: entry.text || entry.title || 'Вариант', url: absolute(entry.url, currentRequest), active: !!entry.active }; });
+        if (choice.season >= seasonOptions.length) choice.season = 0;
+        component.filter({ season: seasonOptions.map(function (entry) { return entry.text; }), voice: [] }, choice);
+        var linkIndex = -1;
+        for (var li = 0; li < seasonOptions.length; li++) {
+          if (seasonOptions[li].active) { linkIndex = li; break; }
+        }
+        if (linkIndex < 0) linkIndex = choice.season;
+        choice.season = linkIndex;
+        if (seasonOptions[linkIndex] && seasonOptions[linkIndex].url) return request(seasonOptions[linkIndex].url);
+      }
+      component.empty();
+    }
+
+    function request(url) {
+      if (destroyed) return;
+      currentRequest = absolute(url, provider.url);
+      var gen = ++requestGeneration;
+      network.clear();
+      network.timeout(20000);
+      network.native(z01AccountUrl(currentRequest), function (response) {
+        if (destroyed || gen !== requestGeneration) return;
+        if (response && typeof response === 'object' && response.rch) {
+          z01EnsureRch(response, function () { request(currentRequest); }, function (error) {
+            Lampa.Noty.show(error || 'Z01: RCH недоступен');
+            component.doesNotAnswer();
+          });
+          return;
+        }
+        readHtml(response, currentRequest);
+      }, function () {
+        if (destroyed || gen !== requestGeneration) return;
+        component.doesNotAnswer();
+      }, false, { dataType: 'text', headers: z01FreeHeaders() });
+    }
+
+    this.searchByTitle = function (_newObject, query) {
+      object = _newObject;
+      choice = component.getChoice(provider.key);
+      if (!choice) choice = emptyChoice();
+      var url = z01MovieParams(provider.url, object.movie, query, !!object.clarification, false);
+      component.loading(true);
+      request(url);
+    };
+
+    this.search = function (_newObject, similars) {
+      if (similars && similars[0] && similars[0].url) request(similars[0].url);
+    };
+
+    this.extendChoice = function (saved) {
+      if (saved) Lampa.Arrays.extend(choice, saved, true);
+    };
+
+    this.filter = function (type, a, b) {
+      var kind = a && a.stype;
+      if (kind === 'season') {
+        seasonPinned = true;
+        choice.season = b.index;
+        component.saveChoice(choice, provider.key);
+        if (seasonOptions[b.index] && seasonOptions[b.index].url) request(seasonOptions[b.index].url);
+      } else if (kind === 'voice') {
+        voicePinned = true;
+        choice.voice = b.index;
+        choice.voice_name = voiceOptions[b.index] ? voiceOptions[b.index].text : '';
+        component.saveChoice(choice, provider.key);
+        if (voiceOptions[b.index] && voiceOptions[b.index].url) request(voiceOptions[b.index].url);
+      }
+    };
+
+    this.reset = function () {
+      choice = emptyChoice();
+      seasonOptions = [];
+      voiceOptions = [];
+      seasonPinned = false;
+      voicePinned = false;
+      currentItems = [];
+      requestGeneration++;
+      network.clear();
+    };
+
+    this.destroy = function () {
+      destroyed = true;
+      requestGeneration++;
+      network.clear();
+      currentItems = [];
+    };
+  }
+
   // Shared setup extracted so the pattern is consistent across all three online plugins.
   // Explorer expects: object.movie, object.source (optional), object.params (optional).
   // Filter expects: object.search, object.movie, object.search_one, object.search_two — all
@@ -941,9 +1705,9 @@
     var scroll = _c.scroll;
     var files = _c.files;
     var filter = _c.filter;
-    var sources = {
-      fxapi: fxapi
-    };
+    var activeZ01Source = null;
+    var z01AvailableSources = [];
+    var sourceSelectHandler = function () {};
     var last;
     var extended;
     var selected_id;
@@ -966,6 +1730,24 @@
       var _this = this;
 
       source = this.createSource();
+      sourceSelectHandler = function (provider) {
+        if (!provider) return;
+        var nextKey = provider.key || 'fxapi';
+        if (nextKey === balanser) {
+          modernOpen = '';
+          if (modernFrame) modernFrame.options.hide().empty();
+          return;
+        }
+        if (source && source.destroy) source.destroy();
+        activeZ01Source = nextKey === 'fxapi' ? null : provider;
+        selected_id = null;
+        balanser = nextKey;
+        modernOpen = '';
+        _this.reset();
+        source = _this.createSource();
+        _this.extendChoice();
+        _this.search();
+      };
 
       filter.onSearch = function (value) {
         Lampa.Activity.replace({
@@ -1010,7 +1792,8 @@
     };
 
     this.createSource = function () {
-      return new sources[balanser](this, object);
+      if (balanser === 'fxapi' || !activeZ01Source) return new fxapi(this, object);
+      return new z01FreeSource(this, object, activeZ01Source);
     };
 
     /**
@@ -1805,7 +2588,7 @@
       var sub = object.movie.original_title || object.movie.original_name || '';
       var picture = object.movie.backdrop_path || object.movie.poster_path || '';
       var art = picture ? Lampa.TMDB.image('t/p/w300' + picture) : '';
-      header.find('.lo-head__eyebrow').text(eyebrow || 'Lampa Online  •  FILMIX');
+      header.find('.lo-head__eyebrow').text(eyebrow || 'LAMPA ONLINE  •  ' + currentProviderLabel().toUpperCase());
       header.find('.lo-head__title').text(title);
       header.find('.lo-head__sub').text(sub && sub !== title ? sub : (object.movie.release_date || object.movie.first_air_date || ''));
       if (art) {
@@ -1821,8 +2604,56 @@
       return modernFrame;
     }
 
+    function currentProviderLabel() {
+      return activeZ01Source ? activeZ01Source.name : 'Filmix · основной';
+    }
+
+    function renderModernSourceOptions(frame, chip) {
+      frame.options.empty();
+      function appendOption(info, note) {
+        var option = $('<div class="lo-option selector"><div class="lo-option__in"><div class="lo-option__title"></div><div class="lo-option__note"></div></div></div>');
+        option.find('.lo-option__title').text(info.name);
+        option.find('.lo-option__note').text(note);
+        if (info.key === balanser) option.addClass('lo-option--active');
+        option.on('hover:enter', function () { sourceSelectHandler(info); }).on('hover:focus', function (e) {
+          last = e.target;
+          scroll.update($(e.target), true);
+        });
+        frame.options.append(option);
+      }
+      appendOption({ key: 'fxapi', name: 'Filmix · основной' }, 'Основной источник');
+      if (!z01AvailableSources.length) {
+        var loading = $('<div class="lo-message"><div class="lo-message__title">Загрузка бесплатных источников</div><div class="lo-message__text">Получаем список Z01…</div></div>');
+        frame.options.append(loading);
+        z01DiscoverSources(object.movie, function (list) {
+          z01AvailableSources = list || [];
+          if (modernFrame === frame && modernOpen === 'source') renderModernSourceOptions(frame, chip);
+        }, function (error) {
+          if (modernFrame === frame && modernOpen === 'source') {
+            frame.options.empty().append($('<div class="lo-message"><div class="lo-message__title">Не удалось загрузить источники Z01</div><div class="lo-message__text"></div></div>'));
+            frame.options.find('.lo-message__text').text(String(error || 'Проверь подключение и повтори попытку.'));
+          }
+        }, object.search || object.movie.title || object.movie.name || '', !!object.clarification);
+      } else {
+        z01AvailableSources.forEach(function (info) { appendOption(info, 'Бесплатный источник Z01'); });
+      }
+      frame.options.show();
+      frame.toolbar.find('.lo-chip').removeClass('lo-chip--open');
+      chip.addClass('lo-chip--open');
+      Lampa.Controller.enable('content');
+    }
+
     function addModernSourceChip(frame) {
-      var chip = $('<div class="lo-chip lo-chip--source"><div class="lo-chip__name">Источник</div><div class="lo-chip__value">Filmix · основной</div></div>');
+      var chip = $('<div class="lo-chip lo-chip--source selector"><div class="lo-chip__name">Источник</div><div class="lo-chip__value"></div><div class="lo-chip__arrow"></div></div>');
+      chip.find('.lo-chip__value').text(currentProviderLabel());
+      chip.on('hover:enter', function () {
+        modernOpen = modernOpen === 'source' ? '' : 'source';
+        if (modernOpen) renderModernSourceOptions(frame, chip);
+        else frame.options.hide().empty();
+      }).on('hover:focus', function (e) {
+        last = e.target;
+        scroll.update($(e.target), true);
+      });
       frame.toolbar.append(chip);
     }
 
@@ -1919,7 +2750,7 @@
 
     this.similars = function (json) {
       var self = this;
-      var frame = makeModernFrame('ВЫБЕРИТЕ ВАРИАНТ  •  FILMIX');
+      var frame = makeModernFrame('ВЫБЕРИТЕ ВАРИАНТ  •  ' + currentProviderLabel().toUpperCase());
       addModernSourceChip(frame);
       addModernSearchChip(frame);
       frame.list.append($('<div class="lo-message"><div class="lo-message__title">Найдено несколько вариантов</div><div class="lo-message__text">Выберите фильм или сериал из списка.</div></div>'));
@@ -1960,7 +2791,7 @@
       var serial = !!object.movie.name;
       var drawItems = items.slice();
       this.getEpisodes(items[0].season, function (episodes) {
-        var frame = makeModernFrame(serial ? 'СЕЗОНЫ И СЕРИИ  •  FILMIX' : 'ВЫБОР ВЕРСИИ  •  FILMIX');
+        var frame = makeModernFrame(serial ? 'СЕЗОНЫ И СЕРИИ  •  ' + currentProviderLabel().toUpperCase() : 'ВЫБОР ВЕРСИИ  •  ' + currentProviderLabel().toUpperCase());
         fillModernToolbar(frame);
         var viewed = Lampa.Storage.cache('online_view', 5000, []);
         var choice = self.getChoice();
@@ -2115,7 +2946,7 @@
           progressFill = progress.find('.lo-progress__fill');
           frame.header.after(progress);
           updateViewedStatus();
-        } else statusNode.text('Filmix');
+        } else statusNode.text(currentProviderLabel());
 
         last = focusElement ? focusElement[0] : (firstElement ? firstElement[0] : false);
         if (last) scroll.update($(last), true);
@@ -2124,20 +2955,20 @@
     };
 
     this.empty = function () {
-      var frame = makeModernFrame('FILMIX  •  НЕТ ВИДЕО');
+      var frame = makeModernFrame(currentProviderLabel().toUpperCase() + '  •  НЕТ ВИДЕО');
       addModernSourceChip(frame);
       addModernSearchChip(frame);
-      frame.list.append('<div class="lo-message"><div class="lo-message__title">Видео не найдено</div><div class="lo-message__text">Для этого названия Filmix не вернул доступных вариантов.</div></div>');
+      frame.list.append('<div class="lo-message"><div class="lo-message__title">Видео не найдено</div><div class="lo-message__text">Выбранный источник не вернул доступных вариантов.</div></div>');
       last = frame.toolbar.find('.selector')[0] || false;
       this.loading(false);
     };
 
     this.doesNotAnswer = function () {
       this.reset();
-      var frame = makeModernFrame('FILMIX  •  НЕТ ОТВЕТА');
+      var frame = makeModernFrame(currentProviderLabel().toUpperCase() + '  •  НЕТ ОТВЕТА');
       addModernSourceChip(frame);
       addModernSearchChip(frame);
-      frame.list.append('<div class="lo-message"><div class="lo-message__title">Filmix не ответил</div><div class="lo-message__text">Проверь подключение или попробуй повторить поиск позже.</div></div>');
+      frame.list.append('<div class="lo-message"><div class="lo-message__title">Источник не ответил</div><div class="lo-message__text">Проверь подключение или попробуй повторить поиск позже.</div></div>');
       last = frame.toolbar.find('.selector')[0] || false;
       this.loading(false);
     };
@@ -2208,8 +3039,8 @@
     var manifest = {
       type: 'video',
       version: FX_VERSION,
-      name: 'Lampa Online — Filmix',
-      description: 'Обновлённый интерфейс в стиле Z01 с Filmix в качестве основного источника.',
+      name: 'Lampa Online — Filmix + Z01 Free',
+      description: 'Filmix по умолчанию и дополнительные бесплатные источники Z01. VIP-функции исключены.',
       component: 'online_fxapi',
       onContextMenu: function onContextMenu(object) {
         return {
