@@ -475,31 +475,32 @@
             }
         });
 
-        var manifest = {
-            type: 'video',
-            version: '1.0.2-grid',
-            name: 'Filmix (Grid UI)',
-            description: 'Filmix с сеткой серий и группировкой переводов',
-            component: 'filmix_grid',
-            onContextMenu: function (card) {
-                return {
-                    name: Lampa.Lang.translate('online_watch') || 'Смотреть онлайн',
-                    description: ''
-                };
-            },
-            onContextLauch: function (card) {
-                console.log('[FilmixGrid] onContextLauch');
-                Lampa.Component.add('filmix_grid', FilmixGridComponent);
-                Lampa.Activity.push({
-                    url: '',
-                    title: Lampa.Lang.translate('online_watch') || 'Онлайн',
-                    component: 'filmix_grid',
-                    search: card.title,
-                    movie: card,
-                    page: 1
-                });
-            }
+var manifest = {
+    type: 'video',
+    version: '1.0.3-grid',
+    name: 'Filmix (Grid UI)',
+    description: 'Filmix с сеткой серий и группировкой переводов',
+    component: 'filmix_grid',
+    onContextMenu: function (card) {
+        // Используем title вместо name — это требование актуального API Lampa
+        return {
+            title: Lampa.Lang.translate('online_watch') || 'Смотреть онлайн',
+            icon: 'video' // добавляем иконку, чтобы пункт было легче заметить
         };
+    },
+    onContextLauch: function (card) {
+        console.log('[FilmixGrid] onContextLauch triggered', card);
+        Lampa.Component.add('filmix_grid', FilmixGridComponent);
+        Lampa.Activity.push({
+            url: '',
+            title: Lampa.Lang.translate('online_watch') || 'Онлайн',
+            component: 'filmix_grid',
+            search: card.title,
+            movie: card,
+            page: 1
+        });
+    }
+};
 
         Lampa.Manifest.plugins = manifest;
 
