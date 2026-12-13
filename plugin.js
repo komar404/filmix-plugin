@@ -2,7 +2,7 @@
     'use strict';
 
     // ============================================================
-    // 1. БАЗА: API-ХОСТЫ, ТОКЕНЫ, ЗАПРОСЫ (ИЗ fx.js)
+    // 1. ЗАЩИТА ОТ ПОВТОРНОЙ ЗАГРУЗКИ И БАЗОВЫЕ КОНСТАНТЫ
     // ============================================================
     if (window.online_filmix_grid) return;
     window.online_filmix_grid = true;
@@ -13,6 +13,9 @@
     var API_HOSTS = ['http://filmixapp.cyou', 'http://fxapp.biz', 'http://filmixapp.vip'];
     var APK_DEFAULT = '2.2.13';
 
+    // ============================================================
+    // 2. АВТОРИЗАЦИЯ И ЗАПРОСЫ К API (как в fx.js)
+    // ============================================================
     var unic_id = Lampa.Storage.get('fxapi_uid', '');
     if (!unic_id) {
         unic_id = Lampa.Utils.uid(16);
@@ -64,10 +67,10 @@
     }
 
     // ============================================================
-    // 2. УТИЛИТЫ ДЛЯ РАЗБОРА ДАННЫХ (ИЗ fx.js)
+    // 3. УТИЛИТЫ ДЛЯ РАЗБОРА ДАННЫХ
     // ============================================================
     function normalizeString(str) {
-        return str.toLowerCase().replace(/[^a-zа-я0-9]/g, '');
+        return (str || '').toLowerCase().replace(/[^a-zа-я0-9]/g, '');
     }
 
     function isPlaylistMap(playlist) {
@@ -98,7 +101,7 @@
     }
 
     function normalizeStreamQualities(list) {
-        var cap = window.fxapi ? window.fxapi.max_qualitie : 720;
+        var cap = (window.fxapi && window.fxapi.max_qualitie) || 720;
         var seen = {};
         var out = [];
         (list || []).forEach(function (q) {
@@ -114,7 +117,7 @@
     function parseEpisodeNumbers(link, seasonNum, episodeId) {
         var episodeNum = parseInt(episodeId, 10);
         var season = seasonNum;
-        var match = link.slice(link.lastIndexOf('/') + 1).match(/s(\d+)e(\d+?)_\d+\.mp4/i);
+        var match = (link || '').slice(link.lastIndexOf('/') + 1).match(/s(\d+)e(\d+?)_\d+\.mp4/i);
         if (match) {
             season = parseInt(match[1], 10);
             episodeNum = parseInt(match[2], 10);
@@ -125,14 +128,10 @@
     }
 
     function buildCatalog(data) {
-        var catalog = {
-            type: 'empty',
-            seasonKeys: [],
-            voicesBySeason: {},
-            episodes: {}
-        };
+        var catalog = { type: 'empty', seasonKeys: [], voicesBySeason: {}, episodes: {}, movies: [] };
         var pl = data.player_links;
 
+        // ----- Сериалы -----
         if (isPlaylistMap(pl.playlist)) {
             catalog.type = 'series';
             catalog.seasonKeys = playlistSeasonKeys(pl.playlist);
@@ -174,15 +173,28 @@
                 catalog.voicesBySeason[seasonKey] = voiceNames;
                 catalog.episodes[seasonKey] = voiceMap;
             });
-        } else if (pl.movie && pl.movie.length) {
+        }
+        // ----- Фильмы -----
+        else if (pl.movie && pl.movie.length) {
             catalog.type = 'movie';
-            // ... (логика для фильмов, аналогичная fx.js)
+            pl.movie.forEach(function (movieFile) {
+                if (!movieFile || !movieFile.link || /заблокировано/i.test(movieFile.translation || '')) return;
+
+                var qualities = normalizeStreamQualities(movieFile.link.match(/\[([\d,\s]*)\]/) ? movieFile.link.match(/\[([\d,\s]*)\]/)[1].split(',').map(function (q) { return parseInt(q, 10); }) : []);
+                if (!qualities.length) return;
+
+                catalog.movies.push({
+                    translation: movieFile.translation,
+                    linkTemplate: movieFile.link.replace(/_\[([\d,\s]*)\]\.mp4/i, '_%s.mp4'),
+                    qualities: qualities
+                });
+            });
         }
         return catalog;
     }
 
     // ============================================================
-    // 3. КОМПОНЕНТ С СЕТКОЙ (UI)
+    // 4. КОМПОНЕНТ С СЕТКОЙ
     // ============================================================
     function FilmixGridComponent(object) {
         var network = new Lampa.Reguest();
@@ -194,7 +206,7 @@
         var currentVoice = '';
         var lastFocused;
 
-        // ---- 3.1. Загрузка и поиск ----
+        // ---- 4.1. Загрузка и поиск ----
         this.create = function () { return this.render(); };
 
         this.start = function () {
@@ -226,7 +238,7 @@
                     return;
                 }
                 var card = json.find(function (c) {
-                    c.year = parseInt(c.year || c.alt_name.split('-').pop());
+                    c.year = parseInt(c.year || (c.alt_name || '').split('-').pop());
                     return c.year === year && normalizeString(c.original_title) === normalizeString(object.movie.original_title);
                 }) || json[0];
                 if (card) _this.loadPost(card.id);
@@ -239,7 +251,7 @@
         this.loadPost = function (id) {
             var _this = this;
             apiGet(network, 'post/' + id, '', undefined, function (found) {
-                if (found && (found.player_links.movie || isPlaylistMap(found.player_links.playlist))) {
+                if (found && (isPlaylistMap(found.player_links && found.player_links.playlist) || (found.player_links && found.player_links.movie && found.player_links.movie.length))) {
                     catalog = buildCatalog(found);
                     _this.buildFilter();
                     _this.renderGrid();
@@ -253,11 +265,16 @@
             });
         };
 
-        // ---- 3.2. Фильтры (сезон, перевод с группировкой как в Z01) ----
+        // ---- 4.2. Фильтры (сезон + перевод с группировкой) ----
         this.buildFilter = function () {
             var _this = this;
-            if (!catalog || catalog.type !== 'series') {
-                // Для фильмов фильтр можно упростить или скрыть
+            if (!catalog) {
+                filter.set('filter', []);
+                return;
+            }
+
+            // Для фильмов фильтр не нужен — просто показываем список переводов.
+            if (catalog.type === 'movie') {
                 filter.set('filter', []);
                 return;
             }
@@ -266,21 +283,17 @@
                 return { title: Lampa.Lang.translate('torrent_serial_season') + ' ' + seasonLabel(key), index: i };
             });
 
-            // Группировка переводов (по мотивам Z01UI.voiceGroups)
             var voices = catalog.voicesBySeason[catalog.seasonKeys[currentSeason]] || [];
             var groups = {};
             voices.forEach(function (voice) {
-                var kind = getVoiceKind(voice); // 'dub', 'mvo', 'dvo', ...
+                var kind = getVoiceKind(voice);
                 if (!groups[kind]) groups[kind] = { title: getVoiceKindTitle(kind), items: [] };
                 groups[kind].items.push({ title: voice, index: voices.indexOf(voice) });
             });
 
             var voiceSubmenu = [];
             Object.keys(groups).forEach(function (kind) {
-                voiceSubmenu.push({
-                    title: groups[kind].title,
-                    items: groups[kind].items
-                });
+                voiceSubmenu.push({ title: groups[kind].title, items: groups[kind].items });
             });
 
             filter.set('filter', [
@@ -292,32 +305,27 @@
                 },
                 {
                     title: Lampa.Lang.translate('torrent_parser_voice'),
-                    subtitle: currentVoice || voices[0],
+                    subtitle: currentVoice || voices[0] || '',
                     items: voiceSubmenu.length ? voiceSubmenu : voices.map(function (v, i) { return { title: v, index: i }; }),
                     stype: 'voice'
                 },
-                {
-                    title: Lampa.Lang.translate('torrent_parser_reset'),
-                    reset: true
-                }
+                { title: Lampa.Lang.translate('torrent_parser_reset'), reset: true }
             ]);
 
             filter.onSelect = function (type, a, b) {
-                if (type === 'filter') {
-                    if (a.reset) {
-                        currentSeason = 0;
-                        currentVoice = '';
-                    } else if (a.stype === 'season') {
-                        currentSeason = b.index;
-                        // при смене сезона сбрасываем перевод на первый доступный
-                        var newVoices = catalog.voicesBySeason[catalog.seasonKeys[currentSeason]] || [];
-                        currentVoice = newVoices[0] || '';
-                    } else if (a.stype === 'voice') {
-                        currentVoice = a.items[b.index].title;
-                    }
-                    _this.buildFilter();
-                    _this.renderGrid();
+                if (type !== 'filter') return;
+                if (a.reset) {
+                    currentSeason = 0;
+                    currentVoice = '';
+                } else if (a.stype === 'season') {
+                    currentSeason = b.index;
+                    var newVoices = catalog.voicesBySeason[catalog.seasonKeys[currentSeason]] || [];
+                    currentVoice = newVoices[0] || '';
+                } else if (a.stype === 'voice') {
+                    currentVoice = a.items[b.index].title;
                 }
+                _this.buildFilter();
+                _this.renderGrid();
             };
         };
 
@@ -331,35 +339,60 @@
             return 'other';
         }
         function getVoiceKindTitle(kind) {
-            var map = {
-                dub: 'Дубляж', mvo: 'Многоголосый', dvo: 'Двухголосый',
-                avo: 'Авторский', orig: 'Оригинал', sub: 'Субтитры', other: 'Другие'
-            };
+            var map = { dub: 'Дубляж', mvo: 'Многоголосый', dvo: 'Двухголосый', avo: 'Авторский', orig: 'Оригинал', sub: 'Субтитры', other: 'Другие' };
             return map[kind] || 'Перевод';
         }
 
-        // ---- 3.3. Отрисовка сетки ----
+        // ---- 4.3. Отрисовка сетки ----
         this.renderGrid = function () {
             var _this = this;
             scroll.clear();
-            if (!catalog || catalog.type !== 'series') {
-                // ... логика для фильмов
+            if (!catalog) {
+                this.doesNotAnswer();
                 return;
             }
 
+            // ----- Фильмы -----
+            if (catalog.type === 'movie') {
+                if (!catalog.movies.length) {
+                    this.doesNotAnswer();
+                    return;
+                }
+                var movieGrid = $('<div class="category-full mapping--grid cols--4"></div>');
+                catalog.movies.forEach(function (movie) {
+                    var maxQ = normalizeStreamQualities(movie.qualities)[0] || 0;
+                    var card = $(`
+                        <div class="full-episode selector">
+                            <div class="full-episode__img">
+                                <div class="full-episode__num">▶</div>
+                            </div>
+                            <div class="full-episode__title">${movie.translation}</div>
+                            <div class="full-episode__quality">${maxQ ? maxQ + 'p' : ''}</div>
+                        </div>
+                    `);
+                    card.on('hover:enter', function () { _this.playMovie(movie, maxQ); })
+                        .on('hover:focus', function (e) { lastFocused = e.target; scroll.update($(e.target), true); });
+                    movieGrid.append(card);
+                });
+                scroll.append(movieGrid);
+                Lampa.Controller.enable('content');
+                return;
+            }
+
+            // ----- Сериалы -----
             var seasonKey = catalog.seasonKeys[currentSeason];
             var voice = currentVoice || (catalog.voicesBySeason[seasonKey] || [])[0];
             var episodes = (catalog.episodes[seasonKey] && catalog.episodes[seasonKey][voice]) || {};
 
-            // Контейнер для сетки
-            var grid = $('<div class="category-full mapping--grid cols--6"></div>');
+            if (!Object.keys(episodes).length) {
+                this.doesNotAnswer();
+                return;
+            }
 
+            var grid = $('<div class="category-full mapping--grid cols--6"></div>');
             Object.keys(episodes).sort(function (a, b) { return parseInt(a, 10) - parseInt(b, 10); }).forEach(function (epNum) {
                 var ep = episodes[epNum];
-                var qualities = normalizeStreamQualities(ep.qualities);
-                var maxQ = qualities[0] || 0;
-
-                // Карточка эпизода (упрощённый шаблон, можно стилизовать под Z01)
+                var maxQ = normalizeStreamQualities(ep.qualities)[0] || 0;
                 var card = $(`
                     <div class="full-episode selector">
                         <div class="full-episode__img">
@@ -369,47 +402,38 @@
                         <div class="full-episode__quality">${maxQ ? maxQ + 'p' : ''}</div>
                     </div>
                 `);
-
-                card.on('hover:enter', function () {
-                    _this.playEpisode(ep, maxQ);
-                }).on('hover:focus', function (e) {
-                    lastFocused = e.target;
-                    scroll.update($(e.target), true);
-                });
-
+                card.on('hover:enter', function () { _this.playEpisode(ep, maxQ); })
+                    .on('hover:focus', function (e) { lastFocused = e.target; scroll.update($(e.target), true); });
                 grid.append(card);
             });
-
             scroll.append(grid);
             Lampa.Controller.enable('content');
         };
 
-        // ---- 3.4. Воспроизведение ----
+        // ---- 4.4. Воспроизведение ----
         this.playEpisode = function (ep, quality) {
-            var token = getToken();
-            var url = Lampa.Utils.addUrlComponent(getProxyUrl() + apiHosts()[0] + '/api/v2/user_profile', devToken(token));
-            // Проверка профиля для качества (можно упростить)
-            network.silent(url, function (profile) {
-                if (profile && profile.user_data) {
-                    if (profile.user_data.is_pro_plus) window.fxapi.max_qualitie = 2160;
-                    else if (profile.user_data.is_pro) window.fxapi.max_qualitie = 1080;
-                }
-                launch();
-            }, function () { launch(); });
-
-            function launch() {
-                var qualities = normalizeStreamQualities(ep.qualities);
-                var playQuality = quality && qualities.indexOf(quality) !== -1 ? quality : qualities[0];
-                var file = ep.linkTemplate.replace('%s.mp4', playQuality + '.mp4');
-                Lampa.Player.play({
-                    title: 'Серия ' + ep.episode,
-                    url: file,
-                    quality: playQuality
-                });
+            var qualities = normalizeStreamQualities(ep.qualities);
+            var playQuality = quality && qualities.indexOf(quality) !== -1 ? quality : qualities[0];
+            if (!playQuality) {
+                Lampa.Noty.show(Lampa.Lang.translate('online_nolink'));
+                return;
             }
+            var file = ep.linkTemplate.replace('%s.mp4', playQuality + '.mp4');
+            Lampa.Player.play({ title: 'Серия ' + ep.episode, url: file, quality: playQuality });
         };
 
-        // ---- 3.5. Вспомогательные методы ----
+        this.playMovie = function (movie, quality) {
+            var qualities = normalizeStreamQualities(movie.qualities);
+            var playQuality = quality && qualities.indexOf(quality) !== -1 ? quality : qualities[0];
+            if (!playQuality) {
+                Lampa.Noty.show(Lampa.Lang.translate('online_nolink'));
+                return;
+            }
+            var file = movie.linkTemplate.replace('%s.mp4', playQuality + '.mp4');
+            Lampa.Player.play({ title: movie.translation, url: file, quality: playQuality });
+        };
+
+        // ---- 4.5. Вспомогательные методы ----
         this.doesNotAnswer = function () {
             scroll.clear();
             var html = Lampa.Template.get('online_does_not_answer', {});
@@ -430,28 +454,47 @@
     }
 
     // ============================================================
-    // 4. ЗАПУСК ПЛАГИНА
+    // 5. ЗАПУСК ПЛАГИНА (С ПЕРЕВОДАМИ!)
     // ============================================================
     function startPlugin() {
+        // Инициализируем глобальный объект для качества
         window.fxapi = window.fxapi || { max_qualitie: 720, is_max_qualitie: false };
 
+        // 5.1. Добавляем перевод для пункта меню — БЕЗ ЭТОГО ПУНКТ НЕ ПОЯВИТСЯ
+        Lampa.Lang.add({
+            online_watch: {
+                ru: 'Смотреть онлайн',
+                en: 'Watch online',
+                uk: 'Дивитися онлайн'
+            },
+            online_nolink: {
+                ru: 'Не удалось извлечь ссылку',
+                en: 'Failed to fetch link'
+            }
+        });
+
+        // 5.2. Регистрируем манифест
         var manifest = {
             type: 'video',
-            version: '1.0.0-grid',
+            version: '1.0.1-grid',
             name: 'Filmix (Grid UI)',
             description: 'Filmix с сеткой серий и группировкой переводов',
             component: 'filmix_grid',
-            onContextMenu: function (obj) {
-                return { name: Lampa.Lang.translate('online_watch'), description: '' };
+            onContextMenu: function (card) {
+                return {
+                    name: Lampa.Lang.translate('online_watch'),
+                    description: ''
+                };
             },
-            onContextLauch: function (obj) {
+            onContextLauch: function (card) {
+                // Убедимся, что компонент добавлен (на случай повторного вызова)
                 Lampa.Component.add('filmix_grid', FilmixGridComponent);
                 Lampa.Activity.push({
                     url: '',
-                    title: 'Filmix',
+                    title: Lampa.Lang.translate('online_watch'),
                     component: 'filmix_grid',
-                    search: obj.title,
-                    movie: obj,
+                    search: card.title,
+                    movie: card,
                     page: 1
                 });
             }
@@ -459,10 +502,11 @@
 
         Lampa.Manifest.plugins = manifest;
 
-        // Добавляем CSS для сетки (можно расширить)
+        // 5.3. Добавляем CSS для сетки
         Lampa.Template.add('filmix_grid_css', `
             <style>
                 .mapping--grid.cols--6 { display: grid; grid-template-columns: repeat(6, 1fr); gap: 1em; }
+                .mapping--grid.cols--4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 1em; }
                 .full-episode { background: rgba(255,255,255,.08); border-radius: .5em; padding: .5em; cursor: pointer; }
                 .full-episode__img { height: 6em; background: rgba(0,0,0,.3); border-radius: .3em; display: flex; align-items: center; justify-content: center; }
                 .full-episode__num { font-size: 2em; font-weight: 600; }
@@ -474,8 +518,10 @@
         $('body').append(Lampa.Template.get('filmix_grid_css', {}, true));
     }
 
-    if (window.appready) startPlugin();
-    else {
+    // 5.4. Запуск после полной инициализации приложения
+    if (window.appready) {
+        startPlugin();
+    } else {
         Lampa.Listener.follow('app', function (e) {
             if (e.type === 'ready') startPlugin();
         });
