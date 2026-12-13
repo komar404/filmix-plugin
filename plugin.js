@@ -1,5 +1,5 @@
 /*
- * Lampa Online — Filmix core with Z01-inspired interface (0.2.0)
+ * Lampa Online — Filmix core with Z01-inspired interface (0.2.2)
  * Based on the Filmix FX source supplied by the user.
  * Filmix remains the primary connected source. The interface is rebuilt in a
  * Z01-inspired style; additional free sources are not integrated in this build.
@@ -13,7 +13,7 @@
   window.lampa_online_hybrid = true;
 
   var LOG_TAG = 'Lampa Online';
-  var FX_VERSION = '0.2.0';
+  var FX_VERSION = '0.2.2';
   var FX_PROXY_DEFAULT = 'https://cors.jacred.stream/';
   var REQUEST_TIMEOUT = 10000;
   var HOST_TIMEOUT = 4000;
@@ -997,10 +997,15 @@
 
       if (filter.addButtonBack) filter.addButtonBack();
       filter.render().find('.filter--sort').remove();
-      // The native FX filter header is intentionally not mounted: Lampa Online
-      // renders its own Z01-inspired search and season/voice controls below.
-      files.appendFiles(scroll.render());
+      // Keep the Explorer header as a hidden layout anchor. Z01 uses it to
+      // calculate the Scroll viewport height; removing it breaks auto-scroll
+      // on long episode grids even when hover:focus handlers call scroll.update.
       scroll.body().addClass('torrent-list');
+      files.appendFiles(scroll.render());
+      files.appendHead(filter.render());
+      scroll.minus(files.render().find('.explorer__files-head'));
+      files.render().find('.explorer__files-head').addClass('lo-hidden-head').css('display', 'none');
+      scroll.minus(files.render().find('.explorer__files-head'));
       this.search();
     };
 
@@ -1963,8 +1968,18 @@
         var focusElement = false;
         var firstElement = false;
         var progressSeen = 0;
+        var total = drawItems.length;
+        var progressFill = null;
+        var statusNode = frame.header.find('.lo-head__status');
         var seasonNo = items[0].season || 1;
         var watchedInSeason = choice.episodes_view && parseInt(choice.episodes_view[seasonNo], 10) || 0;
+
+        // Keep the summary in sync with tile markers without forcing the user to reopen this screen.
+        function updateViewedStatus() {
+          if (!serial || !total) return;
+          statusNode.text(progressSeen + ' / ' + total + ' просмотрено');
+          if (progressFill) progressFill.css('width', Math.round(progressSeen / total * 100) + '%');
+        }
 
         drawItems.forEach(function (element, index) {
           var episode = false;
@@ -2035,8 +2050,10 @@
               viewed.push(hashBehold);
               Lampa.Storage.set('online_view', viewed);
               if (serial) {
+                progressSeen++;
                 card.addClass('lo-tile--seen');
                 if (!card.find('.lo-tile__check').length) card.find('.lo-tile__art').append('<div class="lo-tile__check"></div>');
+                updateViewedStatus();
               }
             }
             var saved = self.getChoice();
@@ -2058,6 +2075,10 @@
               Lampa.Arrays.remove(viewed, hashBehold);
               Lampa.Storage.set('online_view', viewed);
               if (Lampa.Manifest.app_digital >= 177) Lampa.Storage.remove('online_view', hashBehold);
+              if (serial) {
+                progressSeen = Math.max(0, progressSeen - 1);
+                updateViewedStatus();
+              }
             }
             card.removeClass('lo-tile--seen').find('.lo-tile__check').remove();
           };
@@ -2089,13 +2110,12 @@
         });
 
         frame.list.append(grid);
-        var total = drawItems.length;
         if (serial && total) {
           var progress = $('<div class="lo-progress"><div class="lo-progress__fill"></div></div>');
-          progress.find('.lo-progress__fill').css('width', Math.round(progressSeen / total * 100) + '%');
+          progressFill = progress.find('.lo-progress__fill');
           frame.header.after(progress);
-          frame.header.find('.lo-head__status').text(progressSeen + ' / ' + total + ' просмотрено');
-        } else frame.header.find('.lo-head__status').text('Filmix');
+          updateViewedStatus();
+        } else statusNode.text('Filmix');
 
         last = focusElement ? focusElement[0] : (firstElement ? firstElement[0] : false);
         if (last) scroll.update($(last), true);
