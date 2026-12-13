@@ -1,5 +1,5 @@
 /*
- * Lampa Online — Filmix + Z01 free sources (0.3.0)
+ * Lampa Online — Filmix + Z01 free sources (0.3.1)
  * Filmix remains the default and primary source. Additional sources are
  * discovered from the public Z01 free-source list and can be selected manually.
  * Z01 VIP endpoints, premium hosts, and subscription keys are intentionally
@@ -13,7 +13,7 @@
   window.lampa_online_hybrid = true;
 
   var LOG_TAG = 'Lampa Online';
-  var FX_VERSION = '0.3.0';
+  var FX_VERSION = '0.3.1';
   var FX_PROXY_DEFAULT = 'https://cors.jacred.stream/';
   var REQUEST_TIMEOUT = 10000;
   var HOST_TIMEOUT = 4000;
@@ -1275,6 +1275,7 @@
     var currentItems = [];
     var currentRequest = '';
     var requestGeneration = 0;
+    var requestTimer = null;
     var destroyed = false;
     var sourceName = provider && provider.name || 'Z01';
 
@@ -1585,6 +1586,10 @@
             });
           }
         });
+        // Unlike the Filmix adapter, the Z01 adapter used to leave the Activity
+        // loader visible after a successful response. Hide it once the grid is
+        // scheduled for rendering (the same contract used by Filmix success()).
+        component.loading(false);
         return;
       }
 
@@ -1616,10 +1621,23 @@
       if (destroyed) return;
       currentRequest = absolute(url, provider.url);
       var gen = ++requestGeneration;
+      if (requestTimer) clearTimeout(requestTimer);
+      requestTimer = null;
       network.clear();
       network.timeout(20000);
+      // Some third-party endpoints never invoke either Reguest callback. Keep
+      // the UI recoverable instead of leaving the Activity spinner forever.
+      requestTimer = setTimeout(function () {
+        if (destroyed || gen !== requestGeneration) return;
+        requestTimer = null;
+        network.clear();
+        Lampa.Noty.show('Z01: источник не ответил за 25 секунд');
+        component.doesNotAnswer();
+      }, 25000);
       network.native(z01AccountUrl(currentRequest), function (response) {
         if (destroyed || gen !== requestGeneration) return;
+        if (requestTimer) clearTimeout(requestTimer);
+        requestTimer = null;
         if (response && typeof response === 'object' && response.rch) {
           z01EnsureRch(response, function () { request(currentRequest); }, function (error) {
             Lampa.Noty.show(error || 'Z01: RCH недоступен');
@@ -1630,6 +1648,8 @@
         readHtml(response, currentRequest);
       }, function () {
         if (destroyed || gen !== requestGeneration) return;
+        if (requestTimer) clearTimeout(requestTimer);
+        requestTimer = null;
         component.doesNotAnswer();
       }, false, { dataType: 'text', headers: z01FreeHeaders() });
     }
@@ -1675,12 +1695,16 @@
       voicePinned = false;
       currentItems = [];
       requestGeneration++;
+      if (requestTimer) clearTimeout(requestTimer);
+      requestTimer = null;
       network.clear();
     };
 
     this.destroy = function () {
       destroyed = true;
       requestGeneration++;
+      if (requestTimer) clearTimeout(requestTimer);
+      requestTimer = null;
       network.clear();
       currentItems = [];
     };
