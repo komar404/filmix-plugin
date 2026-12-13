@@ -1,5 +1,5 @@
 /*
- * Lampa Online — Filmix + Z01 free sources (0.4.0)
+ * Lampa Online — Filmix + Z01 free sources (0.4.1)
  * Filmix remains the default and primary source. Additional sources are
  * discovered from the public Z01 free-source list and can be selected manually.
  * Z01 VIP endpoints, premium hosts, and subscription keys are intentionally
@@ -13,7 +13,7 @@
   window.lampa_online_hybrid = true;
 
   var LOG_TAG = 'Lampa Online';
-  var FX_VERSION = '0.4.0';
+  var FX_VERSION = '0.4.1';
   var FX_PROXY_DEFAULT = 'https://cors.jacred.stream/';
   var REQUEST_TIMEOUT = 10000;
   var HOST_TIMEOUT = 4000;
@@ -1382,7 +1382,6 @@
           }
           var first = playlist[0];
 
-          if (playlist.length > 1) first.playlist = playlist;
           Lampa.Player.play(first);
           Lampa.Player.playlist(playlist);
           item.mark();
@@ -1653,7 +1652,6 @@
 
       if (!first) first = makeEntry(item, resolved);
       if (!first.url) first.url = resolved.url;
-      if (playlist.length > 1) first.playlist = playlist;
       if (!first.url) {
         Lampa.Noty.show('Z01: не удалось получить ссылку на видео');
         return;
