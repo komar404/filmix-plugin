@@ -1,5 +1,5 @@
 /*
- * Lampa Online — Filmix + Z01 free sources (0.3.2)
+ * Lampa Online — Filmix + Z01 free sources (0.4.0)
  * Filmix remains the default and primary source. Additional sources are
  * discovered from the public Z01 free-source list and can be selected manually.
  * Z01 VIP endpoints, premium hosts, and subscription keys are intentionally
@@ -13,7 +13,7 @@
   window.lampa_online_hybrid = true;
 
   var LOG_TAG = 'Lampa Online';
-  var FX_VERSION = '0.3.2';
+  var FX_VERSION = '0.4.0';
   var FX_PROXY_DEFAULT = 'https://cors.jacred.stream/';
   var REQUEST_TIMEOUT = 10000;
   var HOST_TIMEOUT = 4000;
@@ -480,6 +480,65 @@
   var z01_free_base = Lampa.Storage.get('lampa_online_z01_host', '');
   var z01_rch_state = null;
 
+  function z01UrlHost(url) {
+    var match = String(url || '').match(/^https?:\/\/([^/?#]+)/i);
+    return match ? match[1].toLowerCase() : '';
+  }
+
+  // Retry only public Z01 mirrors. Keep the original URL (path, query and scheme)
+  // and change only the known mirror hostname.
+  function z01MirrorUrls(url) {
+    url = String(url || '');
+    var match = url.match(/^(https?:\/\/)([^/?#]+)([\s\S]*)$/i);
+    if (!match) return [url];
+    var originalHost = match[2].toLowerCase();
+    if (Z01_FREE_HOSTS.indexOf(originalHost) < 0) return [url];
+    var result = [url];
+    Z01_FREE_HOSTS.forEach(function (host) {
+      if (host !== originalHost) result.push(match[1] + host + match[3]);
+    });
+    return result;
+  }
+
+  function z01ErrorStatus(error) {
+    if (typeof error === 'number') return error;
+    if (typeof error === 'string') {
+      var direct = parseInt(error, 10);
+      if (!isNaN(direct)) return direct;
+      var textMatch = error.match(/\b([45]\d\d)\b/);
+      return textMatch ? parseInt(textMatch[1], 10) : 0;
+    }
+    if (!error || typeof error !== 'object') return 0;
+    var values = [
+      error.status,
+      error.statusCode,
+      error.status_code,
+      error.responseCode,
+      error.response && error.response.status,
+      error.jqXHR && error.jqXHR.status,
+      error.xhr && error.xhr.status
+    ];
+    for (var i = 0; i < values.length; i++) {
+      var status = parseInt(values[i], 10);
+      if (!isNaN(status) && status > 0) return status;
+    }
+    return 0;
+  }
+
+  // Do not retry client errors such as 401/403/404/429; retry server errors
+  // and network failures where the transport did not provide an HTTP status.
+  function z01ShouldRetryMirror(error, response) {
+    var status = z01ErrorStatus(error) || z01ErrorStatus(response);
+    return !status || status === 0 || status >= 500;
+  }
+
+  function z01DecodeResponse(response) {
+    if (typeof response !== 'string') return response;
+    var body = response.replace(/^\uFEFF/, '').trim();
+    if (!body || (body.charAt(0) !== '{' && body.charAt(0) !== '[')) return response;
+    try { return JSON.parse(body); } catch (e) { return response; }
+  }
+
   function z01ProtocolList() {
     var protocol = Lampa.Utils && Lampa.Utils.protocol ? Lampa.Utils.protocol() : ((window.location && window.location.protocol === 'https:') ? 'https://' : 'http://');
     if (protocol !== 'https://' && protocol !== 'http://') protocol = 'http://';
@@ -509,7 +568,18 @@
     var params = [];
     var email = Lampa.Storage.get('account_email', '');
     var uid = Lampa.Storage.get('lampac_unic_id', '');
-    var nws = z01_rch_state && z01_rch_state.connectionId;
+    var state = z01_rch_state;
+    var requestHost = z01UrlHost(url);
+    var rchHost = state && z01UrlHost(state.nwsUrl);
+    var nws = '';
+
+    if (state && state.ready && state.connectionId && (!requestHost || !rchHost || requestHost === rchHost)) {
+      nws = state.connectionId;
+    } else if (!state) {
+      // Preserve compatibility with a connection established by the original Z01 plugin.
+      nws = Lampa.Storage.get('lampac_nws_id', '');
+    }
+
     if (email && url.indexOf('account_email=') === -1) params.push('account_email=' + encodeURIComponent(email));
     if (uid && url.indexOf('uid=') === -1) params.push('uid=' + encodeURIComponent(uid));
     if (nws && url.indexOf('nws_id=') === -1) params.push('nws_id=' + encodeURIComponent(nws));
@@ -678,16 +748,49 @@
       return;
     }
     var origin = client.url.replace(/^ws(s?):\/\/([^\/?#]+).*/, 'http$1://$2');
-    $.ajax({
-      url: origin + '/rch/' + uri + '?id=' + encodeURIComponent(rchId),
-      type: 'POST',
-      data: payload,
-      async: true,
-      cache: false,
-      contentType: false,
-      processData: false,
-      error: function () { try { client.invoke('RchResult', rchId, ''); } catch (e) {} }
-    });
+    function send(dataUri, data) {
+      $.ajax({
+        url: origin + '/rch/' + dataUri + '?id=' + encodeURIComponent(rchId),
+        type: 'POST',
+        data: data,
+        async: true,
+        cache: false,
+        contentType: false,
+        processData: false,
+        error: function () { try { client.invoke('RchResult', rchId, ''); } catch (e) {} }
+      });
+    }
+    payload = payload == null ? '' : String(payload);
+    if (uri === 'result' && payload.length > 2000 && typeof CompressionStream !== 'undefined' && typeof TextEncoder !== 'undefined' && typeof ReadableStream !== 'undefined' && typeof Response !== 'undefined') {
+      try {
+        var encoder = new TextEncoder();
+        var readable = new ReadableStream({
+          start: function (controller) {
+            controller.enqueue(encoder.encode(payload));
+            controller.close();
+          }
+        });
+        var compressedStream = readable.pipeThrough(new CompressionStream('gzip'));
+        new Response(compressedStream).arrayBuffer().then(function (buffer) {
+          var compressed = new Uint8Array(buffer);
+          if (compressed.length && compressed.length < payload.length) send('gzresult', new Blob([compressed], { type: 'application/octet-stream' }));
+          else send(uri, payload);
+        }).catch(function () { send(uri, payload); });
+        return;
+      } catch (e) {}
+    }
+    send(uri, payload);
+  }
+
+  function z01CloseRchState(state) {
+    if (!state) return;
+    clearTimeout(state.timer);
+    state.connecting = false;
+    state.ready = false;
+    try {
+      if (state.client && state.client.socket && state.client.socket.close) state.client.socket.close();
+      else if (state.client && state.client.close) state.client.close();
+    } catch (e) {}
   }
 
   function z01EnsureRch(rchJson, callback, onError) {
@@ -695,13 +798,19 @@
       if (onError) onError('Z01: сервер вернул неполные данные RCH');
       return;
     }
-    if (z01_rch_state && z01_rch_state.ready) {
+    var requestedNws = String(rchJson.nws);
+    if (z01_rch_state && z01_rch_state.ready && z01_rch_state.nwsUrl === requestedNws) {
       callback();
       return;
     }
     if (z01_rch_state && z01_rch_state.connecting) {
-      z01_rch_state.waiters.push({ done: callback, fail: onError });
+      if (z01_rch_state.nwsUrl === requestedNws) z01_rch_state.waiters.push({ done: callback, fail: onError });
+      else if (onError) onError('Z01: уже устанавливается RCH-соединение с другим зеркалом');
       return;
+    }
+    if (z01_rch_state && !z01_rch_state.connecting) {
+      z01CloseRchState(z01_rch_state);
+      z01_rch_state = null;
     }
 
     var state = z01_rch_state = {
@@ -709,6 +818,8 @@
       ready: false,
       waiters: [{ done: callback, fail: onError }],
       connectionId: '',
+      nwsUrl: requestedNws,
+      wsUrl: String(rchJson.ws || ''),
       client: null
     };
 
@@ -774,7 +885,12 @@
           });
         });
         client.on('RchClient', function (rchId, url, data, headers, returnHeaders) {
-          // Do not execute server-sent eval/evalrun commands. Only proxy ordinary HTTP(S) requests.
+          // Ping is harmless and part of the transport protocol.
+          if (url === 'ping') {
+            z01SendRchResult(client, rchId, 'result', 'pong');
+            return;
+          }
+          // Never execute server-sent eval/evalrun commands. Proxy only ordinary HTTP(S) requests.
           if (url === 'eval' || url === 'evalrun' || !/^https?:\/\//i.test(String(url || ''))) {
             z01SendRchResult(client, rchId, 'result', '');
             return;
@@ -791,11 +907,17 @@
           }, data, { dataType: 'text', timeout: 8000, headers: requestHeaders, returnHeaders: returnHeaders });
         });
         client.on('Closed', function () {
-          if (z01_rch_state === state) state.ready = false;
+          if (z01_rch_state === state) {
+            state.ready = false;
+            state.connectionId = '';
+          }
           if (state.connecting) failRch('Соединение Z01 RCH закрыто до завершения подключения');
         });
         client.on('Error', function () {
-          if (z01_rch_state === state) state.ready = false;
+          if (z01_rch_state === state) {
+            state.ready = false;
+            state.connectionId = '';
+          }
           if (state.connecting) failRch('Ошибка соединения Z01 RCH');
         });
         client.connect();
@@ -1244,7 +1366,20 @@
             return;
           }
 
-          var playlist = item.season ? items.map(toPlayElement) : [toPlayElement(item)];
+          var playlist;
+          if (item.season) {
+            var currentIndex = -1;
+            for (var episodeIndex = 0; episodeIndex < items.length; episodeIndex++) {
+              if (items[episodeIndex] === item) {
+                currentIndex = episodeIndex;
+                break;
+              }
+            }
+            if (currentIndex < 0) currentIndex = 0;
+            playlist = items.slice(currentIndex).map(toPlayElement);
+          } else {
+            playlist = [toPlayElement(item)];
+          }
           var first = playlist[0];
 
           if (playlist.length > 1) first.playlist = playlist;
@@ -1353,42 +1488,50 @@
     }
 
     function requestJson(url, done, failed, retried) {
-      var net = new Lampa.Reguest();
-      net.timeout(20000);
-      // Some free providers return JSON, while endpoints such as
-      // /lite/cdnvideohub/video.m3u8 may return a plain HLS manifest.
-      // Read text first and decode JSON ourselves to support both formats.
-      net.native(z01AccountUrl(url), function (response) {
-        if (typeof response === 'string') {
-          var body = response.replace(/^\uFEFF/, '').trim();
-          if (/^#EXTM3U(?:\r?\n|$)/i.test(body)) {
-            done({
-              url: url,
-              headers: mergeZ01Headers(),
-              direct_manifest: true
-            });
+      var mirrors = z01MirrorUrls(url);
+
+      function attempt(index, rchRetried) {
+        var target = mirrors[index] || url;
+        var net = new Lampa.Reguest();
+        net.timeout(10000);
+        net.native(z01AccountUrl(target), function (response) {
+          var decoded = z01DecodeResponse(response);
+          if (decoded && typeof decoded === 'object' && decoded.rch) {
+            if (rchRetried) {
+              if (failed) failed('RCH повторно не разрешил ссылку');
+              return;
+            }
+            z01EnsureRch(decoded, function () {
+              attempt(index, true);
+            }, failed);
             return;
           }
-          try { response = JSON.parse(body); } catch (e) {
-            response = { raw_text: body };
+
+          if (typeof decoded === 'string') {
+            var body = decoded.replace(/^\uFEFF/, '').trim();
+            if (/^#EXTM3U(?:\r?\n|$)/i.test(body)) {
+              done({
+                url: target,
+                __z01_request_url: target,
+                headers: mergeZ01Headers(),
+                direct_manifest: true
+              });
+              return;
+            }
+            try { decoded = JSON.parse(body); } catch (e) {
+              decoded = { raw_text: body };
+            }
           }
-        }
-        // Text mode is needed for HLS endpoints, but JSON-wrapped RCH replies
-        // must still follow the same registration/retry flow as regular Z01.
-        if (response && typeof response === 'object' && response.rch) {
-          if (retried) {
-            if (failed) failed('RCH повторно не разрешил ссылку');
-            return;
-          }
-          z01EnsureRch(response, function () {
-            requestJson(url, done, failed, true);
-          }, failed);
-          return;
-        }
-        done(response || {});
-      }, function (error) {
-        if (failed) failed(error);
-      }, false, { dataType: 'text', headers: z01FreeHeaders() });
+          if (decoded && typeof decoded === 'object') decoded.__z01_request_url = target;
+          done(decoded || {});
+        }, function (error, response) {
+          if (index + 1 < mirrors.length && z01ShouldRetryMirror(error, response)) {
+            attempt(index + 1, rchRetried);
+          } else if (failed) failed(error);
+        }, false, { dataType: 'text', headers: z01FreeHeaders() });
+      }
+
+      attempt(0, !!retried);
     }
 
     function resolveFile(item, done, retried) {
@@ -1433,12 +1576,8 @@
           var fallback = cvh.filter(function (entry) { return !!sources[entry.key]; })[0];
           var selected = preferred || fallback;
           resolvedUrl = (selected && sources[selected.key]) || sources.hlsUrl || sources.dashUrl || '';
-          if (selected && !resolvedQuality) {
-            resolvedQuality = {};
-            resolvedQuality[selected.quality + 'p'] = resolvedUrl;
-          } else if (sources.hlsUrl && !resolvedQuality) {
-            resolvedQuality = { 'HLS': sources.hlsUrl };
-          }
+          if (selected) resolvedQuality = resolvedQuality || { [selected.quality + 'p']: resolvedUrl };
+          else if (sources.hlsUrl) resolvedQuality = resolvedQuality || { 'HLS': sources.hlsUrl };
         }
 
         // If the resolver returned a raw manifest, requestJson has mapped its URL
@@ -1447,7 +1586,7 @@
 
         if (resolvedUrl) {
           done({
-            url: absolute(resolvedUrl, item.url),
+            url: absolute(resolvedUrl, (json && json.__z01_request_url) || item.url),
             headers: mergeZ01Headers(item.headers, json.headers),
             quality: resolvedQuality || parseQualityMap(item),
             subtitles: json.subtitles || item.subtitles,
@@ -1676,39 +1815,63 @@
 
     function request(url) {
       if (destroyed) return;
-      currentRequest = absolute(url, provider.url);
+      var initialUrl = absolute(url, provider.url);
+      var mirrors = z01MirrorUrls(initialUrl);
       var gen = ++requestGeneration;
       if (requestTimer) clearTimeout(requestTimer);
       requestTimer = null;
       network.clear();
-      network.timeout(20000);
-      // Some third-party endpoints never invoke either Reguest callback. Keep
-      // the UI recoverable instead of leaving the Activity spinner forever.
+      // Each mirror gets its own bounded network timeout. The overall timer keeps
+      // the Activity recoverable if a transport never invokes either callback.
       requestTimer = setTimeout(function () {
         if (destroyed || gen !== requestGeneration) return;
         requestTimer = null;
         network.clear();
-        Lampa.Noty.show('Z01: источник не ответил за 25 секунд');
+        Lampa.Noty.show('Z01: источник не ответил на доступных зеркалах');
         component.doesNotAnswer();
-      }, 25000);
-      network.native(z01AccountUrl(currentRequest), function (response) {
+      }, 43000);
+
+      function attempt(mirrorIndex) {
         if (destroyed || gen !== requestGeneration) return;
-        if (requestTimer) clearTimeout(requestTimer);
-        requestTimer = null;
-        if (response && typeof response === 'object' && response.rch) {
-          z01EnsureRch(response, function () { request(currentRequest); }, function (error) {
-            Lampa.Noty.show(error || 'Z01: RCH недоступен');
-            component.doesNotAnswer();
-          });
-          return;
-        }
-        readHtml(response, currentRequest);
-      }, function () {
-        if (destroyed || gen !== requestGeneration) return;
-        if (requestTimer) clearTimeout(requestTimer);
-        requestTimer = null;
-        component.doesNotAnswer();
-      }, false, { dataType: 'text', headers: z01FreeHeaders() });
+        var target = mirrors[mirrorIndex] || initialUrl;
+        currentRequest = target;
+        network.clear();
+        network.timeout(10000);
+        network.native(z01AccountUrl(target), function (response) {
+          if (destroyed || gen !== requestGeneration) return;
+          var decoded = z01DecodeResponse(response);
+          if (decoded && typeof decoded === 'object' && decoded.rch) {
+            if (requestTimer) clearTimeout(requestTimer);
+            requestTimer = null;
+            z01EnsureRch(decoded, function () { request(target); }, function (error) {
+              if (destroyed || gen !== requestGeneration) return;
+              Lampa.Noty.show(error || 'Z01: RCH недоступен');
+              component.doesNotAnswer();
+            });
+            return;
+          }
+          if (requestTimer) clearTimeout(requestTimer);
+          requestTimer = null;
+          if (decoded && typeof decoded === 'object') {
+            if (typeof decoded.html === 'string') decoded = decoded.html;
+            else if (typeof decoded.content === 'string') decoded = decoded.content;
+            else if (typeof decoded.data === 'string') decoded = decoded.data;
+            else decoded = '';
+          }
+          readHtml(decoded, target);
+        }, function (error, response) {
+          if (destroyed || gen !== requestGeneration) return;
+          if (mirrorIndex + 1 < mirrors.length && z01ShouldRetryMirror(error, response)) {
+            attempt(mirrorIndex + 1);
+            return;
+          }
+          if (requestTimer) clearTimeout(requestTimer);
+          requestTimer = null;
+          component.doesNotAnswer();
+        }, false, { dataType: 'text', headers: z01FreeHeaders() });
+      }
+
+      attempt(0);
     }
 
     this.searchByTitle = function (_newObject, query) {
